@@ -2,8 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -24,72 +24,138 @@ func newTestServer(t *testing.T, cfg Config) *httptest.Server {
 	if err := svc.Attach(ctx, hub.Emit); err != nil {
 		t.Fatal(err)
 	}
-	assets := fstest.MapFS{"index.html": {Data: []byte("<title>ADM</title>")}}
+	assets := fstest.MapFS{
+		"index.html":         {Data: []byte("<title>FluxLink</title>")},
+		"assets/app.js":      {Data: []byte("export {}")},
+		"assets/app.css":     {Data: []byte("body {}")},
+		"assets/icon.png":    {Data: []byte("icon fixture")},
+		"private-state.json": {Data: []byte("{}")},
+	}
 	srv := httptest.NewServer(Handler(cfg, svc, hub, assets))
 	t.Cleanup(srv.Close)
 	return srv
 }
 
-func TestTokenAuthSetsCookie(t *testing.T) {
-	srv := newTestServer(t, Config{Kind: "android", Token: "s3cret"})
-	jar, _ := cookiejar.New(nil)
-	c := &http.Client{Jar: jar}
+func TestWebViewBootstrap(t *testing.T) {
+	srv := newTestServer(t, Config{Token: "secret"})
+	client := srv.Client()
+	check := func(method, path, bearer string, status int, content string) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader("[]"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != status || !strings.Contains(string(body), content) {
+			t.Fatalf("%s %s: status %d, body %q, error %v", method, path, res.StatusCode, body, err)
+		}
+		if res.Header.Get("Set-Cookie") != "" {
+			t.Fatalf("%s set an unexpected cookie", path)
+		}
+	}
+	check("GET", "/#token=secret", "", 200, "<title>FluxLink</title>")
+	check("GET", "/assets/app.js", "", 200, "export {}")
+	check("GET", "/assets/app.css", "", 200, "body {}")
+	check("GET", "/assets/icon.png", "", 200, "icon fixture")
+	check("GET", "/assets/", "", 404, "")
+	check("GET", "/private-state.json", "", 404, "")
+	check("GET", "/api/ping", "secret", 200, `"kind":"android"`)
+	check("POST", "/api/call/GetState", "secret", 200, `"result":`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("SSE: status %d, content type %q", res.StatusCode, res.Header.Get("Content-Type"))
+	}
+}
+
+func TestBearerAuth(t *testing.T) {
+	srv := newTestServer(t, Config{Token: "s3cret"})
+	c := &http.Client{}
 
 	if r, _ := c.Get(srv.URL + "/api/ping"); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("no token: got %d", r.StatusCode)
 	}
-	if r, _ := c.Get(srv.URL + "/?token=wrong"); r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("wrong token: got %d", r.StatusCode)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ping?token=s3cret", nil)
+	if r, _ := c.Do(req); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query token: got %d", r.StatusCode)
 	}
-	if r, _ := c.Get(srv.URL + "/?token=s3cret"); r.StatusCode != http.StatusOK {
-		t.Fatalf("token: got %d", r.StatusCode)
-	}
-	// The cookie now authorizes API calls without the query parameter.
-	r, err := c.Get(srv.URL + "/api/ping")
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/api/ping", nil)
+	req.Header.Set("Authorization", "Bearer s3cret")
+	r, err := c.Do(req)
 	if err != nil || r.StatusCode != http.StatusOK {
-		t.Fatalf("cookie: %v %d", err, r.StatusCode)
+		t.Fatalf("bearer: %v %d", err, r.StatusCode)
 	}
 }
 
-func TestBasicAuth(t *testing.T) {
-	srv := newTestServer(t, Config{User: "admin", Pass: "pw"})
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ping", nil)
-	if r, _ := http.DefaultClient.Do(req); r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("got %d", r.StatusCode)
-	}
-	req.SetBasicAuth("admin", "pw")
-	if r, _ := http.DefaultClient.Do(req); r.StatusCode != http.StatusOK {
-		t.Fatalf("got %d", r.StatusCode)
-	}
-}
-
-func TestConfine(t *testing.T) {
-	cfg := Config{DownloadRoot: "/downloads"}
-	ok := map[string]string{
-		"":                  "",
-		"videos":            "/downloads/videos",
-		"/downloads/a/b":    "/downloads/a/b",
-		"~/music":           "/downloads/music",
-		"/downloads/x/../y": "/downloads/y",
-	}
-	for in, want := range ok {
-		got, err := confine(cfg, in)
-		if err != nil || got != want {
-			t.Errorf("confine(%q) = %q, %v; want %q", in, got, err, want)
-		}
-	}
-	for _, bad := range []string{"/etc", "../x", "/downloads/../etc", "/downloadsX"} {
-		if _, err := confine(cfg, bad); err == nil {
-			t.Errorf("confine(%q) should fail", bad)
+func TestPrivateAPIRejectsMissingAndInvalidCredentials(t *testing.T) {
+	srv := newTestServer(t, Config{Token: "secret"})
+	for _, endpoint := range []struct{ method, path string }{
+		{"GET", "/api/ping"},
+		{"GET", "/api/events"},
+		{"POST", "/api/call/NetworkStatus"},
+		{"POST", "/api/call/GetState"},
+		{"POST", "/api/call/AddDownload"},
+		{"GET", "/api/unknown"},
+	} {
+		for _, bearer := range []string{"", "Bearer wrong"} {
+			req, err := http.NewRequest(endpoint.method, srv.URL+endpoint.path+"?token=secret", strings.NewReader("[]"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", bearer)
+			req.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s with %q: got %d, want 401", endpoint.method, endpoint.path, bearer, res.StatusCode)
+			}
 		}
 	}
 }
 
-func TestDispatchKindAndPending(t *testing.T) {
+func TestEmptyTokenFailsClosed(t *testing.T) {
+	srv := newTestServer(t, Config{})
+	r, err := http.Get(srv.URL + "/api/ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("empty token: got %d, want %d", r.StatusCode, http.StatusUnauthorized)
+	}
+}
+
+func TestPingAndPendingURLs(t *testing.T) {
 	pending := []string{"https://example.com/a.zip"}
-	srv := newTestServer(t, Config{Kind: "android", PendingURLs: func() []string { p := pending; pending = nil; return p }})
+	srv := newTestServer(t, Config{Token: "s3cret", PendingURLs: func() []string { p := pending; pending = nil; return p }})
+	c := &http.Client{}
 	call := func(m string) string {
-		r, err := http.Post(srv.URL+"/api/call/"+m, "application/json", strings.NewReader("[]"))
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/call/"+m, strings.NewReader("[]"))
+		req.Header.Set("Authorization", "Bearer s3cret")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := c.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,13 +166,24 @@ func TestDispatchKindAndPending(t *testing.T) {
 		b.Write(buf[:n])
 		return strings.TrimSpace(b.String())
 	}
-	if got := call("Kind"); got != `{"result":"android"}` {
-		t.Fatalf("Kind: %s", got)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/ping", nil)
+	req.Header.Set("Authorization", "Bearer s3cret")
+	r, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(body)); got != `{"kind":"android"}` {
+		t.Fatalf("ping: %s", got)
 	}
 	if got := call("PendingURLs"); got != `{"result":["https://example.com/a.zip"]}` {
 		t.Fatalf("PendingURLs: %s", got)
 	}
-	if got := call("PendingURLs"); got != `{"result":null}` && got != `{"result":[]}` {
+	if got := call("PendingURLs"); got != `{"result":[]}` {
 		t.Fatalf("PendingURLs second call: %s", got)
 	}
 }

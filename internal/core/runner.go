@@ -7,6 +7,8 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,8 +20,10 @@ import (
 
 const (
 	// A segment is only split when both halves would be at least this big.
-	minSplit  = 1 << 20
-	chunkSize = 64 << 10
+	minSplit        = 1 << 20
+	minRouteTail    = 256 << 10
+	chunkSize       = 64 << 10
+	readIdleTimeout = 45 * time.Second
 )
 
 var errRangeIgnored = errors.New("server ignored range request")
@@ -44,13 +48,20 @@ type runner struct {
 	errOnce    sync.Once
 
 	routes    *routeSet
+	routeMu   sync.Mutex
 	routesPtr atomic.Pointer[routeSet] // for the progress ticker
 	wg        sync.WaitGroup
 }
 
-func newRunner(m *Manager, id string) *runner {
+func newRunner(m *Manager, job *Job) *runner {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &runner{m: m, id: id, ctx: ctx, cancel: cancel, done: make(chan struct{}), owned: map[*Segment]bool{}}
+	r := &runner{m: m, id: job.ID, ctx: ctx, cancel: cancel, done: make(chan struct{}), owned: map[*Segment]bool{}}
+	r.downloaded.Store(job.Downloaded)
+	for _, segment := range job.Segments {
+		s := segment
+		r.segs = append(r.segs, &s)
+	}
+	return r
 }
 
 // segments returns a copy of the live segment list.
@@ -66,6 +77,7 @@ func (r *runner) segments() []Segment {
 
 func (r *runner) run() {
 	defer close(r.done)
+	defer r.cancel()
 	err := r.download()
 	r.m.finishRunner(r, err)
 }
@@ -79,16 +91,43 @@ func (r *runner) download() error {
 	// A job that ran before owns its name and .part file; only a brand-new job
 	// needs to dodge existing files.
 	ranBefore := job.Probed
-
 	routes, err := r.m.routesFor(job)
+	for errors.Is(err, ErrNoRoute) && sleepCtx(r.ctx, 500*time.Millisecond) {
+		routes, err = r.m.routesFor(job)
+	}
+	if r.ctx.Err() != nil {
+		return r.ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
-	r.routes = newRouteSet(routes)
+	r.routes = newRouteSet(r.ctx, routes)
 	r.routesPtr.Store(r.routes)
+	stopWatching := make(chan struct{})
+	defer close(stopWatching)
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatching:
+				return
+			case <-r.ctx.Done():
+				return
+			case <-ticker.C:
+				r.refreshRoutes(job)
+			}
+		}
+	}()
 
 	// Probe (always on start: also validates that a resume is still safe).
 	pr, err := r.probeAny(job)
+	for r.ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, ErrNoRoute)) {
+		if !sleepCtx(r.ctx, 250*time.Millisecond) {
+			return r.ctx.Err()
+		}
+		pr, err = r.probeAny(job)
+	}
 	if err != nil {
 		return err
 	}
@@ -161,32 +200,56 @@ func (r *runner) segmented(f *os.File, job *Job, fresh bool) error {
 	r.mu.Unlock()
 	r.downloaded.Store(done)
 
-	// Each route (network link / proxy) gets the job's connection count.
-	workers := min(max(job.Connections, 1)*len(r.routes.alive()), 32)
-	for range workers {
-		rt := r.routes.pick()
-		if rt == nil {
-			break
+	// Reallocate released segments and fill newly available route slots.
+	host := jobHost(job.URL)
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	completed := make(chan struct{}, 32)
+	var nextBalance time.Time
+	for r.ctx.Err() == nil {
+		for r.ctx.Err() == nil {
+			rt := r.routes.pick(max(job.Connections, 1))
+			if rt == nil {
+				break
+			}
+			if r.conns.Load() >= 32 || !r.m.tryConnection(host) {
+				if time.Now().After(nextBalance) {
+					r.routes.offerSlot(rt)
+					nextBalance = time.Now().Add(time.Second)
+				}
+				break
+			}
+			seg := r.take(rt)
+			if seg == nil {
+				r.m.releaseConnection(host)
+				break
+			}
+			r.startWorker(f, job, seg, rt, host, completed)
 		}
-		seg := r.take(rt)
-		if seg == nil {
-			break
+		if r.conns.Load() == 0 {
+			done := true
+			for _, s := range r.segments() {
+				if s.Remaining() > 0 {
+					done = false
+					break
+				}
+			}
+			if done {
+				r.wg.Wait()
+				return nil
+			}
 		}
-		r.startWorker(f, job, seg, rt)
+		select {
+		case <-r.ctx.Done():
+		case <-completed:
+		case <-tick.C:
+		}
 	}
 	r.wg.Wait()
 	if r.firstErr != nil {
 		return r.firstErr
 	}
-	if err := r.ctx.Err(); err != nil {
-		return err
-	}
-	for _, s := range r.segments() {
-		if s.Remaining() > 0 {
-			return errors.New("download incomplete")
-		}
-	}
-	return nil
+	return r.ctx.Err()
 }
 
 func splitInitial(size int64, conns int) []Segment {
@@ -210,38 +273,42 @@ func splitInitial(size int64, conns int) []Segment {
 	return segs
 }
 
-// startWorker runs one connection: it downloads seg, then keeps taking
-// work until none is left. If its route fails while other routes are alive,
-// the route is dropped for this download and its work moves elsewhere.
-func (r *runner) startWorker(f *os.File, job *Job, seg *Segment, rt *routeState) {
+// A route cancellation releases the unfinished segment for reassignment.
+func (r *runner) startWorker(f *os.File, job *Job, seg *Segment, rt *routeState, host string, completed chan<- struct{}) {
+	r.conns.Add(1)
+	rt.conns.Add(1)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		r.conns.Add(1)
-		rt.conns.Add(1)
-		defer func() {
-			r.conns.Add(-1)
-			rt.conns.Add(-1)
-		}()
-		for seg != nil {
-			if err := r.fetchRange(f, job, seg, rt); err != nil {
-				if r.ctx.Err() == nil && shouldDropRoute(err) && r.routes.drop(rt) {
-					r.release(seg)
-					// Keep the connection count up on the remaining routes.
-					if next := r.routes.pick(); next != nil {
-						if s := r.take(next); s != nil {
-							r.startWorker(f, job, s, next)
-						}
-					}
-					return
-				}
+		err := r.fetchRange(f, job, seg, rt)
+		r.release(seg)
+		if err != nil && r.ctx.Err() == nil && rt.ctx.Err() == nil {
+			if errors.Is(err, errRangeIgnored) {
 				r.fail(err)
-				return
+			} else {
+				r.refreshRoutes(job)
+				if rt.ctx.Err() == nil && !r.routes.drop(rt) {
+					r.fail(err)
+				}
 			}
-			r.release(seg)
-			seg = r.take(rt)
+		}
+		rt.conns.Add(-1)
+		r.conns.Add(-1)
+		r.m.releaseConnection(host)
+		select {
+		case completed <- struct{}{}:
+		default:
 		}
 	}()
+}
+
+func (r *runner) refreshRoutes(job *Job) {
+	r.routeMu.Lock()
+	defer r.routeMu.Unlock()
+	routes, err := r.m.routesFor(job)
+	if err == nil || errors.Is(err, ErrNoRoute) {
+		r.routes.reconcile(routes)
+	}
 }
 
 // take returns an unowned incomplete segment, or splits the largest active
@@ -266,7 +333,13 @@ func (r *runner) take(rt *routeState) *Segment {
 			best = s
 		}
 	}
-	if best == nil || best.Remaining() < 2*minSplit {
+	minTail := int64(minSplit)
+	if rt != nil && rt.Label != "" {
+		// A fast route can finish a useful tail before the slow route drains
+		// its remaining range. Keep initial splits larger to limit requests.
+		minTail = minRouteTail
+	}
+	if best == nil || best.Remaining() < 2*minTail {
 		return nil
 	}
 	pos := best.Start + best.Done
@@ -305,14 +378,14 @@ func (r *runner) fetchRange(f *os.File, job *Job, seg *Segment, rt *routeState) 
 		if err == nil {
 			return nil
 		}
-		if r.ctx.Err() != nil {
-			return r.ctx.Err()
+		if rt.ctx.Err() != nil {
+			return rt.ctx.Err()
 		}
 		if errors.Is(err, errRangeIgnored) || attempt >= maxRetries || !retryable(err) {
 			return err
 		}
-		if !sleepCtx(r.ctx, backoff(attempt, err)) {
-			return r.ctx.Err()
+		if !sleepCtx(rt.ctx, backoff(attempt, err)) {
+			return rt.ctx.Err()
 		}
 	}
 }
@@ -322,16 +395,17 @@ func (r *runner) fetchOnce(f *os.File, job *Job, seg *Segment, rt *routeState, f
 	if url == "" {
 		url = job.URL
 	}
-	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(rt.ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	applyHeaders(req, job.Headers)
+	applyHeadersForURL(req, job.Headers, job.URL)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, end))
 	if job.ETag != "" {
 		req.Header.Set("If-Range", job.ETag)
 	}
-	resp, err := rt.Client.Do(req)
+	resp, last, finish, err := rt.request(req)
+	defer finish()
 	if err != nil {
 		return err
 	}
@@ -345,38 +419,39 @@ func (r *runner) fetchOnce(f *os.File, job *Job, seg *Segment, rt *routeState, f
 	if start := contentRangeStart(resp.Header.Get("Content-Range")); start != from {
 		return errRangeIgnored
 	}
-	return r.copyInto(f, resp.Body, seg, rt)
+	return r.copyInto(f, idleReader{ctx: rt.ctx, body: resp.Body, timeout: readIdleTimeout}, seg, rt, last, true)
 }
 
 // copyInto writes body at the segment's cursor until the segment's (possibly
 // shrinking) end is reached.
-func (r *runner) copyInto(f *os.File, body io.Reader, seg *Segment, rt *routeState) error {
+func (r *runner) copyInto(f *os.File, body io.Reader, seg *Segment, rt *routeState, last *atomic.Int64, segmented bool) error {
 	buf := make([]byte, chunkSize)
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
-			if err := r.m.limiter.WaitN(r.ctx, n); err != nil {
+			if err := r.m.limiter.WaitN(rt.ctx, n); err != nil {
 				return err
 			}
 			r.mu.Lock()
 			pos := seg.Start + seg.Done
 			allowed := min(int64(n), seg.End-pos+1)
-			r.mu.Unlock()
 			if allowed > 0 {
 				if _, err := f.WriteAt(buf[:allowed], pos); err != nil {
+					r.mu.Unlock()
 					r.fail(err) // disk errors are fatal for the whole job
 					return err
 				}
-				r.mu.Lock()
 				seg.Done += allowed
 				finished := seg.Remaining() <= 0
 				r.mu.Unlock()
 				r.downloaded.Add(allowed)
 				rt.bytes.Add(allowed)
-				if finished {
+				last.Store(time.Now().UnixMilli())
+				if finished || (segmented && rt.yield.CompareAndSwap(true, false)) {
 					return nil
 				}
 			} else {
+				r.mu.Unlock()
 				return nil
 			}
 		}
@@ -398,29 +473,54 @@ func (r *runner) copyInto(f *os.File, body io.Reader, seg *Segment, rt *routeSta
 // stream downloads over a single connection for servers without range
 // support or unknown sizes. It always restarts from zero.
 func (r *runner) stream(f *os.File, job *Job) error {
-	rt := r.routes.pick()
-	if rt == nil {
-		return errors.New("no working network route")
+	for {
+		rt := r.routes.pick(1)
+		if rt == nil {
+			if !sleepCtx(r.ctx, 500*time.Millisecond) {
+				return r.ctx.Err()
+			}
+			continue
+		}
+		err := r.streamOnRoute(f, job, rt)
+		if err == nil || r.ctx.Err() != nil || rt.ctx.Err() == nil {
+			return err
+		}
+	}
+}
+
+func (r *runner) streamOnRoute(f *os.File, job *Job, rt *routeState) error {
+	host := jobHost(job.URL)
+	if !r.m.acquireConnection(rt.ctx, host) {
+		return rt.ctx.Err()
 	}
 	r.conns.Store(1)
 	rt.conns.Store(1)
 	defer func() {
 		r.conns.Store(0)
 		rt.conns.Store(0)
+		r.m.releaseConnection(host)
 	}()
 	maxRetries := r.m.settingsCopy().MaxRetries
 	for attempt := 0; ; attempt++ {
 		err := r.streamOnce(f, job, rt)
-		if err == nil || r.ctx.Err() != nil || attempt >= maxRetries || !retryable(err) {
+		if err == nil || rt.ctx.Err() != nil || attempt >= maxRetries || !retryable(err) {
 			if r.ctx.Err() != nil {
 				return r.ctx.Err()
 			}
 			return err
 		}
-		if !sleepCtx(r.ctx, backoff(attempt, err)) {
-			return r.ctx.Err()
+		if !sleepCtx(rt.ctx, backoff(attempt, err)) {
+			return rt.ctx.Err()
 		}
 	}
+}
+
+func jobHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 func (r *runner) streamOnce(f *os.File, job *Job, rt *routeState) error {
@@ -435,13 +535,15 @@ func (r *runner) streamOnce(f *os.File, job *Job, rt *routeState) error {
 	r.segs = []*Segment{seg}
 	r.mu.Unlock()
 	r.downloaded.Store(0)
+	r.routes.resetSample(rt)
 
-	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, job.URL, nil)
+	req, err := http.NewRequestWithContext(rt.ctx, http.MethodGet, job.URL, nil)
 	if err != nil {
 		return err
 	}
-	applyHeaders(req, job.Headers)
-	resp, err := rt.Client.Do(req)
+	applyHeadersForURL(req, job.Headers, job.URL)
+	resp, last, finish, err := rt.request(req)
+	defer finish()
 	if err != nil {
 		return err
 	}
@@ -449,7 +551,7 @@ func (r *runner) streamOnce(f *os.File, job *Job, rt *routeState) error {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return &httpError{code: resp.StatusCode, status: resp.Status, retryAfter: resp.Header.Get("Retry-After")}
 	}
-	err = r.copyInto(f, resp.Body, seg, rt)
+	err = r.copyInto(f, idleReader{ctx: rt.ctx, body: resp.Body, timeout: readIdleTimeout}, seg, rt, last, false)
 	if err == io.ErrUnexpectedEOF && job.Size <= 0 {
 		err = nil // unknown length: EOF is the end
 	}
@@ -461,6 +563,25 @@ func (r *runner) streamOnce(f *os.File, job *Job, rt *routeState) error {
 		r.m.setSize(r.id, size)
 	}
 	return err
+}
+
+// Track only the interval in which this request owns a transport connection.
+func (rt *routeState) request(req *http.Request) (*http.Response, *atomic.Int64, func(), error) {
+	last := new(atomic.Int64)
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		rt.requestMu.Lock()
+		if rt.requests == nil {
+			rt.requests = make(map[*atomic.Int64]bool)
+		}
+		rt.requests[last] = true
+		rt.requestMu.Unlock()
+	}}
+	resp, err := rt.Client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	return resp, last, func() {
+		rt.requestMu.Lock()
+		delete(rt.requests, last)
+		rt.requestMu.Unlock()
+	}, err
 }
 
 type httpError struct {
@@ -478,6 +599,39 @@ func retryable(err error) bool {
 	}
 	return !errors.Is(err, context.Canceled)
 }
+
+// idleReader makes cancellation and stalled response bodies bounded. HTTP
+// header timeouts do not cover a server that accepts a request and then stops
+// producing bytes. Each read gets an inactivity deadline; a large transfer is
+// not capped as long as it continues making progress.
+type idleReader struct {
+	ctx     context.Context
+	body    io.ReadCloser
+	timeout time.Duration
+}
+
+func (r idleReader) Read(dst []byte) (int, error) {
+	type result struct {
+		n   int
+		err error
+	}
+	resultCh := make(chan result, 1)
+	go func() { n, err := r.body.Read(dst); resultCh <- result{n, err} }()
+	t := time.NewTimer(r.timeout)
+	defer t.Stop()
+	select {
+	case out := <-resultCh:
+		return out.n, out.err
+	case <-r.ctx.Done():
+		_ = r.body.Close()
+		return 0, r.ctx.Err()
+	case <-t.C:
+		_ = r.body.Close()
+		return 0, fmt.Errorf("download read idle timeout after %s", r.timeout)
+	}
+}
+
+func (r idleReader) Close() error { return r.body.Close() }
 
 func backoff(attempt int, err error) time.Duration {
 	var he *httpError

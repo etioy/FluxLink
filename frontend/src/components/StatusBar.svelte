@@ -38,10 +38,8 @@
     <span class="num">{store.counts.active}</span> active
   </span>
   <span class="hidden sm:inline"><span class="num">{store.counts.queued}</span> queued</span>
-  {#if api.kind === 'mock'}
-    <span class="rounded bg-warn-soft px-1.5 py-px font-medium text-warn" title="Running in a browser without the Go engine">Preview<span class="hidden sm:inline"> · simulated engine</span></span>
-  {:else if api.kind === 'server' && !store.online}
-    <span class="rounded bg-bad-soft px-1.5 py-px font-medium text-bad">Reconnecting to server…</span>
+  {#if !store.online}
+    <span class="rounded bg-bad-soft px-1.5 py-px font-medium text-bad">Reconnecting to engine…</span>
   {/if}
   {#if store.selected.size > 1}
     <span class="text-accent-hi"><span class="num">{store.selected.size}</span> selected</span>
@@ -52,19 +50,24 @@
     <span class="num text-fg-2">{speed(store.totalSpeed)}</span>
   </span>
 
+  {#each store.links.filter((link) => link.kind === 'wifi' || link.kind === 'cellular') as link (link.id)}
+    <span class="hidden items-center gap-1 sm:flex" title={`${link.label} contribution`}>
+      <span class="size-1.5 rounded-full {link.enabled ? 'bg-accent-2' : 'bg-fg-3/50'}"></span>
+      <span class="max-w-20 truncate">{link.label}</span>
+      <span class="num text-fg-2">{speed(store.linkSpeed[link.id] ?? 0)}</span>
+    </span>
+  {/each}
+
   <button
     class="flex h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 transition-colors hover:bg-surface-2 hover:text-fg"
     onclick={() => (store.networkOpen = true)}
-    title="Network: connections and proxy"
+    title="Network connections"
   >
     {#if store.activeLinks.length >= 2}
       <Icon name="merge" size={13} class="text-accent-2" />
       <span class="num">{store.activeLinks.length}</span>
     {:else}
       <Icon name="globe" size={13} />
-    {/if}
-    {#if store.proxyName('') !== 'Direct'}
-      <span class="hidden max-w-[140px] truncate sm:inline">{store.proxyName('')}</span>
     {/if}
   </button>
 

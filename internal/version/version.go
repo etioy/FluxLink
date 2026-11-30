@@ -6,7 +6,7 @@ package version
 // Version is the running build's version (semver without the "v").
 var Version = "0.0.0-dev"
 
-// Repo is the GitHub repository releases are published to.
+// Repo identifies the upstream source repository for attribution.
 const Repo = "StrStark/advance-download-manager"
 
 // IsDev reports whether this is an unreleased development build.

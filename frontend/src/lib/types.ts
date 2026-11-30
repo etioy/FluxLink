@@ -30,8 +30,6 @@ export interface Job {
   connections: number
   segments: Segment[] | null
   headers?: Record<string, string>
-  /** "" = default, "direct", "system", or a proxy profile ID */
-  proxy?: string
   position: number
   retries: number
   createdAt: number
@@ -54,81 +52,21 @@ export interface Settings {
   speedLimit: number
   maxRetries: number
   perHostLimit: number
+  globalConnectionLimit: number
   userAgent: string
   theme: 'system' | 'dark' | 'light'
   categorizeByType: boolean
-  clipboardWatch: boolean
-  notifyOnComplete: boolean
-  proxies: ProxyProfile[] | null
-  subscriptions: Subscription[] | null
-  defaultProxy: string
-  proxyBypass: string[] | null
   multiLink: boolean
   links: string[] | null
-  autostart: boolean
-  onboarded: boolean
-  noUpdateCheck: boolean
+  cellularConsent: boolean
+  allowVpn: boolean
 }
 
 export interface AppInfo {
   version: string
-  shell: 'desktop' | 'server' | 'android' | 'mock'
   os: string
   arch: string
-  install: 'deb' | 'portable' | 'windows' | 'macos' | 'android' | 'container' | 'server'
-  canUpdateInApp: boolean
   repoUrl: string
-}
-
-export interface ReleaseAsset {
-  name: string
-  url: string
-  size: number
-}
-
-export interface Release {
-  version: string
-  name: string
-  notes: string
-  url: string
-  publishedAt: string
-  assets: ReleaseAsset[] | null
-}
-
-export interface UpdateInfo {
-  current: string
-  available: boolean
-  release?: Release
-  asset?: ReleaseAsset
-}
-
-/** A download handed over by the browser extension. */
-export interface ExternalDownload {
-  url: string
-  filename?: string
-  referrer?: string
-  cookies?: string
-  userAgent?: string
-  size?: number
-  mime?: string
-}
-
-export type ProxyType = 'http' | 'https' | 'socks5' | 'vmess' | 'vless' | 'trojan' | 'shadowsocks'
-
-export interface ProxyProfile {
-  id: string
-  name: string
-  type: ProxyType
-  url: string
-  server?: string
-  subscriptionId?: string
-}
-
-export interface Subscription {
-  id: string
-  name: string
-  url: string
-  updatedAt: number
 }
 
 export type LinkKind = 'ethernet' | 'wifi' | 'cellular' | 'usb' | 'vpn' | 'other'
@@ -139,32 +77,27 @@ export interface NetLink {
   label: string
   kind: LinkKind
   addrs: string[] | null
+  dnsServers?: string[] | null
   enabled: boolean
+  policyBlocked: boolean
+  state?: 'connecting' | 'available' | 'connected' | 'unavailable' | 'policy-blocked'
 }
 
-export interface LinkCheck {
-  latencyMs: number
-  error?: string
-}
-
-export interface ProxyTest {
-  ok: boolean
-  latencyMs: number
-  ip?: string
-  error?: string
-}
-
-export interface ProxyParse {
-  profiles: ProxyProfile[] | null
-  errors: string[] | null
+export type CellularObservation = 'unknown' | 'standby' | 'connecting' | 'disconnected' | 'policy-blocked'
+export interface NetworkStatus {
+  links: NetLink[]
+  cellular: CellularObservation
 }
 
 export interface PathStat {
+  workers: number
+  established: number
   id: string
   label: string
   kind: string
   speed: number
   conns: number
+  bytes: number
 }
 
 export interface Progress {
@@ -198,17 +131,15 @@ export interface AddRequest {
   headers?: Record<string, string>
   paused?: boolean
   size?: number
-  proxy?: string
 }
 
 export interface BatchRequest {
   name: string
-  dir: string
+  dir?: string
   maxParallel: number
   sequential: boolean
   connections: number
   paused: boolean
-  proxy?: string
   items: AddRequest[]
 }
 

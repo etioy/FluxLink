@@ -12,4 +12,4 @@
   }
 </script>
 
-<span class="inline-flex h-5 items-center rounded-md px-1.5 text-[11px] font-semibold {map[status][1]}">{map[status][0]}</span>
+<span class="status-chip font-semibold {map[status][1]}" class:ready={status === 'downloading'}>{map[status][0]}</span>

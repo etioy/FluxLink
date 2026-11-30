@@ -24,3 +24,9 @@ mobile/dist/*
 .vscode/
 *.swp
 .DS_Store
+
+# Local read-only upstream source preservation (archive, not active Go packages)
+/.upstream-snapshots/
+
+# Local development history and phase reports
+/local-development/

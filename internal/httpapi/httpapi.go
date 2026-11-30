@@ -1,6 +1,5 @@
-// Package httpapi exposes the service over HTTP: a JSON RPC endpoint that
-// mirrors the desktop bindings, server-sent events for live updates, and the
-// UI assets. Used by the headless server and the Android app.
+// Package httpapi exposes the Android service over authenticated loopback
+// HTTP: JSON RPC, server-sent events, and embedded UI assets.
 package httpapi
 
 import (
@@ -9,8 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,32 +19,18 @@ import (
 
 // Config controls how the API is exposed.
 type Config struct {
-	// Kind is reported to the UI ("server" or "android").
-	Kind string
-	// Basic auth (browser prompt). Empty Pass disables it.
-	User, Pass string
-	// Token auth for embedded use (Android): the UI is opened with ?token=…,
-	// which sets a cookie used for every later request. Empty disables it.
+	// Token is the bearer capability for the API. Embedded UI assets carry no secrets.
 	Token string
-	// When set, every download folder must live under DownloadRoot.
-	DownloadRoot string
 	// PendingURLs returns (once) links handed to the app before the UI loaded.
 	PendingURLs func() []string
 }
 
 // Handler serves the UI assets and the API for svc. Events emitted through
-// hub are streamed to connected browsers.
+// hub are streamed to the Android WebView.
 func Handler(cfg Config, svc *service.Service, hub *Hub, assets fs.FS) http.Handler {
-	if cfg.Kind == "" {
-		cfg.Kind = "server"
-	}
-	if cfg.DownloadRoot != "" {
-		cfg.DownloadRoot = filepath.Clean(cfg.DownloadRoot)
-	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServerFS(assets))
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"kind": cfg.Kind})
+		writeJSON(w, http.StatusOK, map[string]string{"kind": "android"})
 	})
 	mux.HandleFunc("GET /api/events", hub.serve)
 	mux.HandleFunc("POST /api/call/{method}", func(w http.ResponseWriter, r *http.Request) {
@@ -63,48 +46,42 @@ func Handler(cfg Config, svc *service.Service, hub *Hub, assets fs.FS) http.Hand
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"result": res})
 	})
-	// Lets the browser save a finished download to the viewer's computer.
-	mux.HandleFunc("GET /api/file/{id}", func(w http.ResponseWriter, r *http.Request) {
-		p, err := svc.CompletedPath(r.PathValue("id"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
+	root := http.NewServeMux()
+	api := withAuth(cfg, mux)
+	root.Handle("/api", api)
+	root.Handle("/api/", api)
+	static := http.FileServerFS(assets)
+	root.Handle("GET /assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, err := fs.Stat(assets, r.URL.Path[1:])
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", pathEscape(filepath.Base(p))))
-		http.ServeFile(w, r, p)
+		static.ServeHTTP(w, r)
+	}))
+	root.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, assets, "index.html")
 	})
-	return withAuth(cfg, mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		root.ServeHTTP(w, r)
+	})
 }
 
-const tokenCookie = "adm_token"
-
 func withAuth(cfg Config, next http.Handler) http.Handler {
-	if cfg.Pass == "" && cfg.Token == "" {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.Token != "" {
-			if q := r.URL.Query().Get("token"); q != "" && eq(q, cfg.Token) {
-				http.SetCookie(w, &http.Cookie{Name: tokenCookie, Value: cfg.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-				next.ServeHTTP(w, r)
-				return
-			}
-			if c, err := r.Cookie(tokenCookie); err == nil && eq(c.Value, cfg.Token) {
-				next.ServeHTTP(w, r)
-				return
-			}
-			if cfg.Pass == "" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
-		u, p, ok := r.BasicAuth()
-		if !ok || !eq(u, cfg.User) || !eq(p, cfg.Pass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="ADM", charset="UTF-8"`)
+		if cfg.Token == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		const prefix = "Bearer "
+		if auth := r.Header.Get("Authorization"); len(auth) > len(prefix) && auth[:len(prefix)] == prefix && eq(auth[len(prefix):], cfg.Token) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
 }
 
@@ -114,18 +91,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func pathEscape(s string) string {
-	var b strings.Builder
-	for _, c := range []byte(s) {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-._~", c) >= 0 {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
-		}
-	}
-	return b.String()
 }
 
 // ---------- RPC ----------
@@ -139,17 +104,16 @@ func arg[T any](args []json.RawMessage, i int) (T, error) {
 	return v, err
 }
 
-// dispatch maps a method name to the service. The method set mirrors the
-// desktop bindings so the frontend can use either transport.
+// dispatch maps retained Android RPC methods to the service.
 func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage) (any, error) {
 	switch method {
-	case "Kind":
-		return cfg.Kind, nil
 	case "GetState":
 		return s.GetState(), nil
 	case "PendingURLs":
 		if cfg.PendingURLs != nil {
-			return cfg.PendingURLs(), nil
+			if urls := cfg.PendingURLs(); urls != nil {
+				return urls, nil
+			}
 		}
 		return []string{}, nil
 	case "Probe":
@@ -158,8 +122,7 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 			return nil, err
 		}
 		h, _ := arg[map[string]string](a, 1)
-		via, _ := arg[string](a, 2)
-		return s.Probe(u, h, via), nil
+		return s.Probe(u, h), nil
 	case "ProbeMany":
 		session, err := arg[string](a, 0)
 		if err != nil {
@@ -169,18 +132,8 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		via, _ := arg[string](a, 2)
-		s.ProbeMany(session, urls, via)
+		s.ProbeMany(session, urls)
 		return nil, nil
-	case "ExtractURLs":
-		t, err := arg[string](a, 0)
-		return s.ExtractURLs(t), err
-	case "ExpandPattern":
-		p, err := arg[string](a, 0)
-		if err != nil {
-			return nil, err
-		}
-		return s.ExpandPattern(p)
 	case "ParseImport":
 		name, err := arg[string](a, 0)
 		if err != nil {
@@ -197,15 +150,9 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 			return nil, err
 		}
 		return s.DiskFree(d)
-	case "ChooseDirectory":
-		// No native dialog in a browser; the UI edits the path as text.
-		return arg[string](a, 0)
 	case "AddDownload":
 		req, err := arg[core.AddRequest](a, 0)
 		if err != nil {
-			return nil, err
-		}
-		if req.Dir, err = confine(cfg, req.Dir); err != nil {
 			return nil, err
 		}
 		return s.AddDownload(req)
@@ -213,14 +160,6 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 		req, err := arg[core.BatchRequest](a, 0)
 		if err != nil {
 			return nil, err
-		}
-		if req.Dir, err = confine(cfg, req.Dir); err != nil {
-			return nil, err
-		}
-		for i := range req.Items {
-			if req.Items[i].Dir, err = confine(cfg, req.Items[i].Dir); err != nil {
-				return nil, err
-			}
 		}
 		return s.CreateBatch(req)
 	case "Pause", "Resume":
@@ -246,83 +185,29 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 		b, err := arg[string](a, 0)
 		s.RetryFailed(b)
 		return nil, err
-	case "UpdateBatch":
-		b, err := arg[core.Batch](a, 0)
-		if err != nil {
-			return nil, err
-		}
-		s.UpdateBatch(b)
-		return nil, nil
 	case "SetSpeedLimit":
 		bps, err := arg[int64](a, 0)
 		s.SetSpeedLimit(bps)
 		return nil, err
 	case "AppInfo":
 		return s.AppInfo(), nil
-	case "CheckUpdate":
-		return s.CheckUpdate()
-	case "InstallUpdate":
-		return nil, s.InstallUpdate()
 	case "ListLinks":
 		return s.ListLinks(), nil
-	case "CheckLinks":
-		return s.CheckLinks(), nil
-	case "XrayAvailable":
-		return s.XrayAvailable(), nil
-	case "ParseProxies":
-		t, err := arg[string](a, 0)
-		return s.ParseProxies(t), err
-	case "FetchSubscription":
-		u, err := arg[string](a, 0)
-		if err != nil {
-			return nil, err
-		}
-		via, _ := arg[string](a, 1)
-		return s.FetchSubscription(u, via)
-	case "TestProxy":
-		p, err := arg[core.ProxyProfile](a, 0)
-		if err != nil {
-			return nil, err
-		}
-		return s.TestProxy(p), nil
+	case "NetworkStatus":
+		return s.NetworkStatus(), nil
 	case "UpdateSettings":
 		st, err := arg[core.Settings](a, 0)
 		if err != nil {
 			return nil, err
 		}
-		if st.DownloadDir, err = confine(cfg, st.DownloadDir); err != nil {
-			return nil, err
-		}
-		st.ClipboardWatch = false // not available headless
 		return s.UpdateSettings(st), nil
 	}
 	return nil, fmt.Errorf("unknown method %q", method)
 }
 
-// confine keeps download folders inside ADM_DOWNLOAD_ROOT (when set), so the
-// web UI can't write to arbitrary places such as the state directory.
-// Relative paths are resolved against the root. Empty stays empty (default).
-func confine(cfg Config, dir string) (string, error) {
-	if cfg.DownloadRoot == "" || dir == "" {
-		return dir, nil
-	}
-	if strings.HasPrefix(dir, "~") {
-		dir = strings.TrimLeft(strings.TrimPrefix(dir, "~"), "/")
-	}
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(cfg.DownloadRoot, dir)
-	}
-	dir = filepath.Clean(dir)
-	rel, err := filepath.Rel(cfg.DownloadRoot, dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("folder must be inside %s", cfg.DownloadRoot)
-	}
-	return dir, nil
-}
-
 // ---------- server-sent events ----------
 
-// Hub fans events out to connected browsers over server-sent events.
+// Hub fans events out to connected WebViews over server-sent events.
 type Hub struct {
 	mu      sync.Mutex
 	clients map[chan []byte]struct{}
@@ -349,7 +234,7 @@ func (h *Hub) Emit(name string, data any) {
 		select {
 		case c <- b:
 		default:
-			// Too slow: drop the client. The browser reconnects and resyncs.
+			// Too slow: drop the client. The WebView reconnects and resyncs.
 			delete(h.clients, c)
 			close(c)
 		}
@@ -380,7 +265,7 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
-	ping := time.NewTicker(25 * time.Second)
+	ping := time.NewTicker(5 * time.Second)
 	defer ping.Stop()
 	for {
 		select {

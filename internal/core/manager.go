@@ -5,28 +5,31 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/StrStark/advance-download-manager/internal/nettransport"
 )
 
 const DefaultUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 
 // Event names emitted to the frontend.
 const (
-	EventProgress = "progress"     // []Progress, a few times per second
-	EventJob      = "job"          // Job, on any state change
-	EventRemoved  = "jobs:removed" // []string
-	EventBatch    = "batch"        // Batch
-	EventBatchDel = "batch:removed"
-	EventDone     = "job:done" // Job, completed
-	EventSettings = "settings"
+	EventProgress     = "progress"             // []Progress, a few times per second
+	EventJob          = "job"                  // Job, on any state change
+	EventRemoved      = "jobs:removed"         // []string
+	EventDeleteExport = "native:delete-export" // []string
+	EventBatch        = "batch"                // Batch
+	EventBatchDel     = "batch:removed"
+	EventDone         = "job:done" // Job, completed
+	EventSettings     = "settings"
 )
 
 // State is a full snapshot for initial UI load.
@@ -44,7 +47,6 @@ type AddRequest struct {
 	Connections int               `json:"connections"`
 	Headers     map[string]string `json:"headers"`
 	Paused      bool              `json:"paused"`
-	Proxy       string            `json:"proxy"`
 	// Hints from a previous probe so the list looks right immediately.
 	Size int64 `json:"size"`
 }
@@ -57,7 +59,6 @@ type BatchRequest struct {
 	Sequential  bool         `json:"sequential"`
 	Connections int          `json:"connections"`
 	Paused      bool         `json:"paused"`
-	Proxy       string       `json:"proxy"`
 	Items       []AddRequest `json:"items"`
 }
 
@@ -65,6 +66,25 @@ type speedState struct {
 	last  int64
 	at    time.Time
 	speed float64
+}
+
+func (s *speedState) update(t time.Time, transferred int64, active bool) float64 {
+	elapsed := t.Sub(s.at).Seconds()
+	delta := transferred - s.last
+	if !active || s.at.IsZero() || delta <= 0 {
+		s.speed = 0
+	} else if elapsed > 0 {
+		rate := float64(delta) / elapsed
+		if s.speed == 0 {
+			s.speed = rate
+		} else {
+			s.speed = 0.35*rate + 0.65*s.speed
+		}
+	} else {
+		return s.speed
+	}
+	s.last, s.at = transferred, t
+	return s.speed
 }
 
 // Manager owns all jobs and schedules runners.
@@ -75,16 +95,21 @@ type Manager struct {
 	batches  map[string]*Batch
 	settings Settings
 	runners  map[string]*runner
-	speeds   map[string]*speedState
 	dirty    bool
 	closing  bool
 
-	client  *http.Client
-	router  Router
-	limiter *Limiter
-	store   *Store
-	emit    Emitter
-	wake    chan struct{}
+	client      *http.Client
+	router      Router
+	privateRoot string
+	persistMu   sync.Mutex
+	limiter     *Limiter
+	store       *Store
+	emit        Emitter
+	wake        chan struct{}
+	connMu      sync.Mutex
+	connTotal   int
+	connHosts   map[string]int
+	connWake    chan struct{}
 }
 
 func DefaultSettings() Settings {
@@ -93,48 +118,98 @@ func DefaultSettings() Settings {
 		home, _ := os.UserHomeDir()
 		dir = filepath.Join(home, "Downloads")
 	}
-	return Settings{
-		DownloadDir:        dir,
-		MaxActive:          3,
-		DefaultConnections: 8,
-		MaxRetries:         6,
-		PerHostLimit:       16,
-		ProxyBypass:        []string{"localhost", "<local>"},
-		Theme:              "system",
-		CategorizeByType:   false,
-		NotifyOnComplete:   true,
+	settings := Settings{
+		DownloadDir:           dir,
+		MaxActive:             3,
+		DefaultConnections:    8,
+		MaxRetries:            6,
+		PerHostLimit:          16,
+		GlobalConnectionLimit: 32,
+		Theme:                 "system",
+		CategorizeByType:      false,
 	}
+	if runtime.GOOS == "android" {
+		settings.MultiLink = true
+		settings.Links = []string{"kind:wifi", "kind:cellular"}
+		settings.CellularConsent = true
+	}
+	return settings
 }
 
 func NewManager(store *Store, emit Emitter) *Manager {
 	if emit == nil {
 		emit = nopEmitter{}
 	}
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     false, // separate TCP connections are the point of segmenting
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-	}
+	transport := nettransport.NewDirect(nil)
 	return &Manager{
-		jobs:     map[string]*Job{},
-		batches:  map[string]*Batch{},
-		runners:  map[string]*runner{},
-		speeds:   map[string]*speedState{},
-		settings: DefaultSettings(),
-		client:   &http.Client{Transport: transport},
-		limiter:  NewLimiter(0),
-		store:    store,
-		emit:     emit,
-		wake:     make(chan struct{}, 1),
+		jobs:      map[string]*Job{},
+		batches:   map[string]*Batch{},
+		runners:   map[string]*runner{},
+		settings:  DefaultSettings(),
+		client:    &http.Client{Transport: transport, CheckRedirect: SafeRedirect},
+		limiter:   NewLimiter(0),
+		store:     store,
+		emit:      emit,
+		wake:      make(chan struct{}, 1),
+		connHosts: map[string]int{},
+		connWake:  make(chan struct{}),
 	}
 }
 
-// SetEmitter swaps the event sink (Wails only provides one after startup).
+func (m *Manager) acquireConnection(ctx context.Context, host string) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		settings := m.settingsCopy()
+		m.connMu.Lock()
+		if m.reserveConnectionLocked(host, settings) {
+			m.connMu.Unlock()
+			return true
+		}
+		wake := m.connWake
+		m.connMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-wake:
+		}
+	}
+}
+
+func (m *Manager) tryConnection(host string) bool {
+	settings := m.settingsCopy()
+	m.connMu.Lock()
+	defer m.connMu.Unlock()
+	return m.reserveConnectionLocked(host, settings)
+}
+
+func (m *Manager) reserveConnectionLocked(host string, settings Settings) bool {
+	if (settings.GlobalConnectionLimit > 0 && m.connTotal >= settings.GlobalConnectionLimit) ||
+		(settings.PerHostLimit > 0 && m.connHosts[host] >= settings.PerHostLimit) {
+		return false
+	}
+	m.connTotal++
+	m.connHosts[host]++
+	return true
+}
+
+func (m *Manager) releaseConnection(host string) {
+	m.connMu.Lock()
+	if m.connTotal > 0 {
+		m.connTotal--
+	}
+	if n := m.connHosts[host]; n <= 1 {
+		delete(m.connHosts, host)
+	} else {
+		m.connHosts[host] = n - 1
+	}
+	close(m.connWake)
+	m.connWake = make(chan struct{})
+	m.connMu.Unlock()
+}
+
+// SetEmitter swaps the event sink.
 func (m *Manager) SetEmitter(e Emitter) {
 	m.mu.Lock()
 	m.emit = e
@@ -179,8 +254,10 @@ func (m *Manager) Shutdown() {
 	m.closing = true
 	rs := make([]*runner, 0, len(m.runners))
 	for id, r := range m.runners {
-		rs = append(rs, r)
-		m.jobs[id].Status = StatusQueued // resume on next launch
+		if j := m.jobs[id]; j != nil {
+			rs = append(rs, r)
+			j.Status = StatusQueued // resume on next launch
+		}
 	}
 	m.mu.Unlock()
 	for _, r := range rs {
@@ -193,6 +270,9 @@ func (m *Manager) Shutdown() {
 		}
 	}
 	m.persist()
+	if transport, ok := m.client.Transport.(*http.Transport); ok {
+		transport.CloseIdleConnections()
+	}
 }
 
 func (m *Manager) loop(ctx context.Context) {
@@ -234,6 +314,8 @@ func (m *Manager) persist() {
 	if m.store == nil {
 		return
 	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	st := m.Snapshot()
 	_ = m.store.Save(st)
 }
@@ -354,9 +436,6 @@ func (m *Manager) AddBatch(req BatchRequest) (Batch, error) {
 			it.Connections = req.Connections
 		}
 		it.Paused = it.Paused || req.Paused
-		if it.Proxy == "" {
-			it.Proxy = req.Proxy
-		}
 		j, err := m.newJobLocked(it, b.ID)
 		if err != nil {
 			continue // skip invalid entries rather than failing the whole batch
@@ -412,7 +491,6 @@ func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 		Status:      StatusQueued,
 		Connections: conns,
 		Headers:     req.Headers,
-		Proxy:       req.Proxy,
 		Position:    m.nextPositionLocked(),
 		CreatedAt:   now(),
 	}
@@ -423,6 +501,9 @@ func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 	if m.settings.CategorizeByType && req.Dir == "" && batchID == "" && j.Category != "other" {
 		j.Dir = filepath.Join(j.Dir, strings.ToUpper(j.Category[:1])+j.Category[1:])
 	}
+	if m.privateRoot != "" {
+		j.Dir = filepath.Join(m.privateRoot, j.ID)
+	}
 	if req.Paused {
 		j.Status = StatusPaused
 	}
@@ -430,6 +511,9 @@ func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 	m.order = append(m.order, j.ID)
 	return j, nil
 }
+
+// SetPrivateDownloadRoot configures Android staging before the manager starts.
+func (m *Manager) SetPrivateDownloadRoot(dir string) { m.privateRoot = dir }
 
 func (m *Manager) nextPositionLocked() int {
 	p := 0
@@ -492,6 +576,7 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 	m.mu.Lock()
 	var stop []*runner
 	var paths []string
+	var exports []string
 	removed := map[string]bool{}
 	for _, id := range ids {
 		j, ok := m.jobs[id]
@@ -505,6 +590,7 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 			paths = append(paths, j.PartPath())
 		} else if deleteFiles {
 			paths = append(paths, j.Path())
+			exports = append(exports, id)
 		}
 		delete(m.jobs, id)
 		removed[id] = true
@@ -522,12 +608,27 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 	m.mu.Unlock()
 	for _, r := range stop {
 		r.cancel()
-		<-r.done
 	}
-	for _, p := range paths {
-		_ = os.Remove(p)
+	// Do not make the authenticated API wait for a stalled response body or
+	// DNS operation. Cleanup is serialized after every runner has stopped, so
+	// a cancellation can never race a worker's final write.
+	cleanup := func() {
+		for _, r := range stop {
+			<-r.done
+		}
+		for _, p := range paths {
+			_ = os.Remove(p)
+		}
+	}
+	if len(stop) > 0 {
+		go cleanup()
+	} else {
+		cleanup()
 	}
 	m.emit.Emit(EventRemoved, ids)
+	if len(exports) > 0 {
+		m.emit.Emit(EventDeleteExport, exports)
+	}
 	for _, b := range emptyBatches {
 		m.emit.Emit(EventBatchDel, b)
 	}
@@ -571,28 +672,6 @@ func (m *Manager) RetryFailed(batchID string) {
 	m.Resume(ids)
 }
 
-// UpdateBatch changes batch-level scheduling options.
-func (m *Manager) UpdateBatch(b Batch) {
-	m.mu.Lock()
-	cur, ok := m.batches[b.ID]
-	if !ok {
-		m.mu.Unlock()
-		return
-	}
-	if b.Name != "" {
-		cur.Name = b.Name
-	}
-	if b.MaxParallel > 0 {
-		cur.MaxParallel = b.MaxParallel
-	}
-	cur.Sequential = b.Sequential
-	m.dirty = true
-	v := *cur
-	m.mu.Unlock()
-	m.emit.Emit(EventBatch, v)
-	m.kick()
-}
-
 // UpdateSettings replaces settings and applies them live.
 func (m *Manager) UpdateSettings(s Settings) Settings {
 	m.mu.Lock()
@@ -603,6 +682,14 @@ func (m *Manager) UpdateSettings(s Settings) Settings {
 		s.DefaultConnections = 1
 	}
 	s.DefaultConnections = min(s.DefaultConnections, 32)
+	if s.PerHostLimit <= 0 {
+		s.PerHostLimit = 16
+	}
+	s.PerHostLimit = min(s.PerHostLimit, 128)
+	if s.GlobalConnectionLimit <= 0 {
+		s.GlobalConnectionLimit = 32
+	}
+	s.GlobalConnectionLimit = min(s.GlobalConnectionLimit, 256)
 	if s.DownloadDir == "" {
 		s.DownloadDir = m.settings.DownloadDir
 	}
@@ -652,11 +739,16 @@ func (m *Manager) schedule() {
 	active := len(m.runners)
 	perBatch := map[string]int{}
 	for id := range m.runners {
-		if b := m.jobs[id].BatchID; b != "" {
+		j := m.jobs[id]
+		if j == nil {
+			continue // a removed runner is still winding down
+		}
+		if b := j.BatchID; b != "" {
 			perBatch[b]++
 		}
 	}
 	var start []Job
+	var pending []*runner
 	for _, id := range m.order {
 		if active >= m.settings.MaxActive {
 			break
@@ -675,18 +767,20 @@ func (m *Manager) schedule() {
 			}
 			perBatch[b.ID]++
 		}
-		r := newRunner(m, id)
+		r := newRunner(m, j)
 		m.runners[id] = r
-		m.speeds[id] = &speedState{last: j.Downloaded, at: time.Now()}
 		j.Status = StatusProbing
 		j.Error = ""
 		active++
 		start = append(start, *j)
-		go r.run()
+		pending = append(pending, r)
 	}
 	m.mu.Unlock()
 	for _, j := range start {
 		m.emit.Emit(EventJob, j)
+	}
+	for _, r := range pending {
+		go r.run()
 	}
 }
 
@@ -731,7 +825,6 @@ func (m *Manager) syncRunnerLocked(id string, r *runner) {
 func (m *Manager) finishRunner(r *runner, err error) {
 	m.mu.Lock()
 	delete(m.runners, r.id)
-	delete(m.speeds, r.id)
 	j, ok := m.jobs[r.id]
 	if !ok {
 		m.mu.Unlock()
@@ -761,6 +854,7 @@ func (m *Manager) finishRunner(r *runner, err error) {
 		} else {
 			j.Status = StatusCompleted
 			j.CompletedAt = now()
+			j.ExportPending = true
 			j.Downloaded = max(j.Downloaded, j.Size)
 			j.Error = ""
 		}
@@ -770,6 +864,7 @@ func (m *Manager) finishRunner(r *runner, err error) {
 	m.mu.Unlock()
 	m.emit.Emit(EventJob, v)
 	if v.Status == StatusCompleted {
+		m.persist()
 		m.emit.Emit(EventDone, v)
 	}
 	m.kick()
@@ -794,26 +889,21 @@ func (m *Manager) tickProgress() {
 	out := make([]Progress, 0, len(m.runners))
 	for id, r := range m.runners {
 		j := m.jobs[id]
-		d := r.downloaded.Load()
-		sp := m.speeds[id]
-		if dt := t.Sub(sp.at).Seconds(); dt > 0 {
-			inst := float64(d-sp.last) / dt
-			if inst < 0 {
-				inst = 0
-			}
-			if sp.speed == 0 {
-				sp.speed = inst
-			} else {
-				sp.speed = 0.35*inst + 0.65*sp.speed
-			}
+		if j == nil {
+			continue // Remove may have detached the job before its runner exits
 		}
-		sp.last, sp.at = d, t
+		d := r.downloaded.Load()
 		p := Progress{
 			ID: id, Status: j.Status, Downloaded: d, Size: j.Size,
-			Speed: sp.speed, Segments: r.segments(), Conns: int(r.conns.Load()),
+			Segments: r.segments(), Conns: int(r.conns.Load()),
 		}
-		if rs := r.routesPtr.Load(); rs != nil && rs.multi() {
-			p.Paths = rs.stats(t)
+		if rs := r.routesPtr.Load(); rs != nil {
+			p.Paths = rs.stats(t, j.Status == StatusDownloading && p.Conns > 0)
+			p.Conns = 0
+			for _, path := range p.Paths {
+				p.Speed += path.Speed
+				p.Conns += path.Conns
+			}
 		}
 		out = append(out, p)
 	}

@@ -1,141 +1,86 @@
 import type {
   AddRequest,
   AppInfo,
-  ExternalDownload,
-  UpdateInfo,
   Batch,
   BatchRequest,
   ImportItem,
   Job,
-  LinkCheck,
-  NetLink,
+  NetworkStatus,
   ProbeResult,
-  ProxyParse,
-  ProxyProfile,
-  ProxyTest,
   Settings,
   State,
 } from './types'
-import { createMockBackend } from './mock'
-
-/**
- * Where the UI is running:
- * - desktop: inside the Wails app, calling Go directly
- * - server:  in a browser, talking to `adm-server` over HTTP + server-sent events
- * - android: in the Android app's WebView; same HTTP API on a loopback port,
- *            plus a small native bridge (window.ADMAndroid)
- * - mock:    in a browser with no backend (UI development)
- */
-export type BackendKind = 'desktop' | 'server' | 'android' | 'mock'
 
 export interface Backend {
-  readonly kind: BackendKind
-  getState(): Promise<State>
+  startEvents(synchronize: (signal: AbortSignal) => Promise<void>): void
+  reconnectEvents(): void
+  getState(signal?: AbortSignal): Promise<State>
   addDownload(req: AddRequest): Promise<Job>
-  probe(url: string, headers?: Record<string, string>, proxy?: string): Promise<ProbeResult>
+  probe(url: string, headers?: Record<string, string>): Promise<ProbeResult>
   /** Probes asynchronously; results arrive as `probe:result` events. */
-  probeMany(session: string, urls: string[], proxy?: string): Promise<void>
-  extractURLs(text: string): Promise<string[]>
-  expandPattern(pattern: string): Promise<string[]>
-  /** Must be called directly from a click handler (the browser needs a user gesture). */
+  probeMany(session: string, urls: string[]): Promise<void>
+  /** Must be called directly from a click handler to open the Android WebView file picker. */
   importFile(): Promise<ImportItem[]>
   createBatch(req: BatchRequest): Promise<Batch>
   pause(ids: string[]): Promise<void>
   resume(ids: string[]): Promise<void>
   remove(ids: string[], deleteFiles: boolean): Promise<void>
   retryFailed(batchId: string): Promise<void>
-  updateBatch(b: Batch): Promise<void>
   openFile(id: string): Promise<void>
-  showInFolder(id: string): Promise<void>
-  /** URL that downloads a finished file to the viewer's computer (server mode). */
-  fileURL(id: string): string | null
-  chooseDirectory(current: string): Promise<string>
+  exportFile(id: string): Promise<void>
+  destination(): string
+  chooseDestination(useDefault: boolean): void
+  showDownloads(): Promise<void>
   updateSettings(s: Settings): Promise<Settings>
   setSpeedLimit(bps: number): Promise<void>
   diskFree(dir: string): Promise<number>
-  /** URLs passed on the command line at launch (returned once). */
+  /** URLs from native Android text sharing (returned once). */
   pendingURLs(): Promise<string[]>
   // ---- network ----
-  listLinks(): Promise<NetLink[]>
-  checkLinks(): Promise<Record<string, LinkCheck>>
-  parseProxies(text: string): Promise<ProxyParse>
-  fetchSubscription(url: string, via: string): Promise<ProxyParse>
-  testProxy(p: ProxyProfile): Promise<ProxyTest>
-  xrayAvailable(): Promise<boolean>
+  networkStatus(): Promise<NetworkStatus>
   // ---- app ----
   appInfo(): Promise<AppInfo>
-  checkUpdate(): Promise<UpdateInfo>
-  /** Downloads and installs the update; progress arrives as `update:progress`. */
-  installUpdate(): Promise<void>
-  /** Browser downloads handed over at launch (returned once). */
-  pendingDownloads(): Promise<ExternalDownload[]>
   on(event: string, cb: (data: any) => void): () => void
 }
 
 /** Native helpers injected by the Android app (MainActivity). */
 interface AndroidBridge {
   openFile(id: string): void
+  exportFile(id: string): void
+  destination(): string
+  chooseDestination(useDefault: boolean): void
   showDownloads(): void
 }
 
 declare global {
   interface Window {
-    ADMAndroid?: AndroidBridge
+    FluxLinkAndroid?: AndroidBridge
     /** Called by Android's back button; returns true if the UI handled it. */
     __admBack?: () => boolean
-    go?: { main: { App: Record<string, (...args: any[]) => Promise<any>> } }
-    runtime?: {
-      EventsOn(name: string, cb: (...data: any[]) => void): () => void
-      [k: string]: any
-    }
   }
 }
 
-function createDesktopBackend(): Backend {
-  const app = () => window.go!.main.App
-  return {
-    kind: 'desktop',
-    getState: () => app().GetState(),
-    addDownload: (r) => app().AddDownload(r),
-    probe: (u, h, p) => app().Probe(u, h ?? {}, p ?? ''),
-    probeMany: (s, u, p) => app().ProbeMany(s, u, p ?? ''),
-    extractURLs: (t) => app().ExtractURLs(t),
-    expandPattern: (p) => app().ExpandPattern(p),
-    importFile: () => app().ImportFile(),
-    createBatch: (r) => app().CreateBatch(r),
-    pause: (ids) => app().Pause(ids),
-    resume: (ids) => app().Resume(ids),
-    remove: (ids, del) => app().Remove(ids, del),
-    retryFailed: (b) => app().RetryFailed(b),
-    updateBatch: (b) => app().UpdateBatch(b),
-    openFile: (id) => app().OpenFile(id),
-    showInFolder: (id) => app().ShowInFolder(id),
-    fileURL: () => null,
-    chooseDirectory: (c) => app().ChooseDirectory(c),
-    updateSettings: (s) => app().UpdateSettings(s),
-    setSpeedLimit: (b) => app().SetSpeedLimit(b),
-    diskFree: (d) => app().DiskFree(d),
-    pendingURLs: () => app().PendingURLs(),
-    listLinks: () => app().ListLinks(),
-    checkLinks: () => app().CheckLinks(),
-    parseProxies: (t) => app().ParseProxies(t),
-    fetchSubscription: (u, v) => app().FetchSubscription(u, v),
-    testProxy: (p) => app().TestProxy(p),
-    xrayAvailable: () => app().XrayAvailable(),
-    appInfo: () => app().AppInfo(),
-    checkUpdate: () => app().CheckUpdate(),
-    installUpdate: () => app().InstallUpdate(),
-    pendingDownloads: () => app().PendingDownloads(),
-    on: (ev, cb) => window.runtime!.EventsOn(ev, cb),
-  }
-}
+async function createAndroidBackend(): Promise<Backend> {
+  const token = new URLSearchParams(location.hash.replace(/^#/, '')).get('token') ?? ''
+  if (!token) throw new Error('Android API capability missing')
+  const auth = { Authorization: `Bearer ${token}` }
+  const res = await fetch('api/ping', { cache: 'no-store', headers: auth })
+  if (!res.ok) throw new Error(`Android engine unavailable (${res.status} ${res.statusText})`)
+  const ping = await res.json()
+  if (ping.kind !== 'android') throw new Error('Unexpected API kind; expected Android loopback API')
+  const android = window.FluxLinkAndroid
+  if (!android) throw new Error('Android native bridge unavailable')
 
-function createServerBackend(kind: 'server' | 'android'): Backend {
   async function call<T = any>(method: string, ...args: unknown[]): Promise<T> {
+    return request(method, args)
+  }
+
+  async function request<T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> {
     const res = await fetch(`api/call/${method}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify(args),
+      signal,
     })
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
     const body = await res.json()
@@ -145,29 +90,59 @@ function createServerBackend(kind: 'server' | 'android'): Backend {
 
   const listeners = new Map<string, Set<(d: any) => void>>()
   const dispatch = (name: string, data: any) => listeners.get(name)?.forEach((cb) => cb(data))
-  let connectedOnce = false
-  const es = new EventSource('api/events')
-  es.onmessage = (e) => {
-    const msg = JSON.parse(e.data) as { name: string; data: any }
-    dispatch(msg.name, msg.data)
+  let eventController: AbortController | undefined
+  async function events(synchronize: (signal: AbortSignal) => Promise<void>) {
+    while (true) {
+      const controller = new AbortController()
+      eventController = controller
+      // A suspended WebView can keep a stream open without receiving data.
+      // The engine sends a heartbeat every five seconds, even when idle.
+      let watchdog = setTimeout(() => controller.abort(), 15000)
+      try {
+        const res = await fetch('api/events', { headers: auth, cache: 'no-store', signal: controller.signal })
+        if (!res.ok || !res.body) throw new Error(`events ${res.status}`)
+        // Go registers this subscriber before flushing headers. Events arriving
+        // during the snapshot are buffered in the stream and read afterwards.
+        await synchronize(controller.signal)
+        dispatch('connection:restored', null)
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        while (true) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          clearTimeout(watchdog)
+          watchdog = setTimeout(() => controller.abort(), 15000)
+          buffer += decoder.decode(chunk.value, { stream: true })
+          const records = buffer.split('\n\n')
+          buffer = records.pop() ?? ''
+          for (const record of records) {
+            const line = record.split('\n').find((x) => x.startsWith('data:'))
+            if (line) {
+              const event = JSON.parse(line.slice(5))
+              dispatch(event.name, event.data)
+            }
+          }
+        }
+      } catch {
+        // Reconnect on read, decode or snapshot failure.
+      } finally {
+        clearTimeout(watchdog)
+        eventController = undefined
+        controller.abort()
+        dispatch('connection:lost', null)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
   }
-  es.onopen = () => {
-    // After a reconnect we may have missed events: ask the store to resync.
-    if (connectedOnce) dispatch('connection:restored', null)
-    connectedOnce = true
-  }
-  es.onerror = () => dispatch('connection:lost', null)
-
-  const android = kind === 'android' ? window.ADMAndroid : undefined
 
   return {
-    kind,
-    getState: () => call('GetState'),
+    startEvents: (synchronize) => { void events(synchronize) },
+    reconnectEvents: () => eventController?.abort(),
+    getState: (signal) => request('GetState', [], signal),
     addDownload: (r) => call('AddDownload', r),
-    probe: (u, h, p) => call('Probe', u, h ?? {}, p ?? ''),
-    probeMany: (s, u, p) => call('ProbeMany', s, u, p ?? ''),
-    extractURLs: (t) => call('ExtractURLs', t),
-    expandPattern: (p) => call('ExpandPattern', p),
+    probe: (u, h) => call('Probe', u, h ?? {}),
+    probeMany: (s, u) => call('ProbeMany', s, u),
     importFile: () =>
       new Promise((resolve, reject) => {
         const input = document.createElement('input')
@@ -190,29 +165,21 @@ function createServerBackend(kind: 'server' | 'android'): Backend {
     resume: (ids) => call('Resume', ids),
     remove: (ids, del) => call('Remove', ids, del),
     retryFailed: (b) => call('RetryFailed', b),
-    updateBatch: (b) => call('UpdateBatch', b),
     openFile: async (id) => {
-      if (android) android.openFile(id)
-      else window.open(`api/file/${encodeURIComponent(id)}`, '_blank')
+      android.openFile(id)
     },
-    showInFolder: async () => android?.showDownloads(),
-    // On a phone the file is already on the device, so offer Open instead.
-    fileURL: (id) => (android ? null : `api/file/${encodeURIComponent(id)}`),
-    chooseDirectory: async (c) => c,
+    exportFile: async (id) => {
+      android.exportFile(id)
+    },
+    destination: () => android.destination(),
+    chooseDestination: (useDefault) => android.chooseDestination(useDefault),
+    showDownloads: async () => android.showDownloads(),
     updateSettings: (s) => call('UpdateSettings', s),
     setSpeedLimit: (b) => call('SetSpeedLimit', b),
     diskFree: (d) => call('DiskFree', d),
-    pendingURLs: async () => [],
-    listLinks: () => call('ListLinks'),
-    checkLinks: () => call('CheckLinks'),
-    parseProxies: (t) => call('ParseProxies', t),
-    fetchSubscription: (u, v) => call('FetchSubscription', u, v),
-    testProxy: (p) => call('TestProxy', p),
-    xrayAvailable: () => call('XrayAvailable'),
+    pendingURLs: () => call('PendingURLs'),
+    networkStatus: () => call('NetworkStatus'),
     appInfo: () => call('AppInfo'),
-    checkUpdate: () => call('CheckUpdate'),
-    installUpdate: () => call('InstallUpdate'),
-    pendingDownloads: async () => [],
     on(ev, cb) {
       if (!listeners.has(ev)) listeners.set(ev, new Set())
       listeners.get(ev)!.add(cb)
@@ -221,21 +188,9 @@ function createServerBackend(kind: 'server' | 'android'): Backend {
   }
 }
 
-async function detect(): Promise<Backend> {
-  if (window.go?.main?.App) return createDesktopBackend()
-  try {
-    const res = await fetch('api/ping', { cache: 'no-store' })
-    const kind = res.ok ? (await res.json()).kind : null
-    if (kind === 'server' || kind === 'android') return createServerBackend(kind)
-  } catch {
-    /* no server */
-  }
-  return createMockBackend()
-}
-
 /** The active backend; assigned by initApi() before the app mounts. */
 export let api: Backend
 
 export async function initApi() {
-  api = await detect()
+  api = await createAndroidBackend()
 }

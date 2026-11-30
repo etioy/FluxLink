@@ -1,6 +1,6 @@
 // Package admmobile is the Android entry point, compiled into an .aar with
-// `gomobile bind`. It runs the same engine as the desktop app and serves the
-// UI on a private loopback port; the Android WebView loads that URL.
+// `gomobile bind`. It runs the Go engine and serves the UI on a private
+// loopback port for the Android WebView.
 //
 // Only gomobile-friendly types (string, int, int64, bool, error, interfaces)
 // appear in the exported API. Kotlin sees it as `admmobile.Admmobile`.
@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -44,13 +46,24 @@ type Listener interface {
 	// OnProgress fires a few times per second while downloads run.
 	OnProgress(active int, bytesPerSec int64, downloaded int64, total int64)
 	// OnDownloadComplete fires for every finished file.
-	OnDownloadComplete(filename string, path string, inBatch bool)
+	OnDownloadComplete(id string, filename string, path string, inBatch bool)
+	OnDeleteExport(id string)
 	// OnMultiLinkChanged tells the app whether to keep extra networks (e.g.
 	// mobile data next to Wi-Fi) connected for multi-link downloads.
 	OnMultiLinkChanged(enabled bool)
-	// OnInstallUpdate asks the app to open the system installer for a
-	// downloaded APK.
-	OnInstallUpdate(apkPath string)
+	OnNetworkPolicyChanged(enabled bool, cellularConsent bool, vpnAllowed bool)
+}
+
+type DNSResolver interface {
+	Resolve(handle int64, generation int64, host string) (string, error)
+}
+
+func SetDNSResolver(resolver DNSResolver) {
+	if resolver == nil {
+		links.SetAndroidLookup(nil)
+		return
+	}
+	links.SetAndroidLookup(resolver.Resolve)
 }
 
 type engine struct {
@@ -73,9 +86,9 @@ var (
 )
 
 // Start launches the engine and the loopback UI server, and returns the URL
-// the WebView should load (it carries a one-time token). Calling it again
+// the WebView should load (it carries the current auth token). Calling it again
 // returns the running instance's URL.
-func Start(dataDir, downloadDir string) (string, error) {
+func Start(dataDir, downloadDir, stateKey string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if eng != nil {
@@ -95,17 +108,19 @@ func Start(dataDir, downloadDir string) (string, error) {
 	}
 
 	e := &engine{hub: httpapi.NewHub()}
-	e.m = core.NewManager(core.NewStore(filepath.Join(dataDir, "state.json")), events{e})
-	e.svc = service.New(e.m)
-	e.svc.SetShell("android", filepath.Join(dataDir, "updates"))
-	e.svc.Installer = func(path string) error {
-		l := e.getListener()
-		if l == nil {
-			return errors.New("the app is not ready to install updates")
+	store := core.NewStore(filepath.Join(dataDir, "state.json"))
+	if stateKey != "" {
+		key, err := base64.RawStdEncoding.DecodeString(stateKey)
+		if err != nil || len(key) != 32 {
+			return "", errors.New("invalid Android state encryption key")
 		}
-		l.OnInstallUpdate(path)
-		return nil
+		store = core.NewEncryptedStore(filepath.Join(dataDir, "state.json"), key)
 	}
+	e.m = core.NewManager(store, events{e})
+	if runtime.GOOS == "android" {
+		e.m.SetPrivateDownloadRoot(downloadDir)
+	}
+	e.svc = service.New(e.m)
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
 	if err := e.svc.Attach(ctx, e.hub.Emit); err != nil {
@@ -124,11 +139,13 @@ func Start(dataDir, downloadDir string) (string, error) {
 		return "", err
 	}
 	assets, _ := fs.Sub(dist, "dist")
-	cfg := httpapi.Config{Kind: "android", Token: token, PendingURLs: e.takePending}
+	cfg := httpapi.Config{Token: token, PendingURLs: e.takePending}
 	e.srv = &http.Server{Handler: httpapi.Handler(cfg, e.svc, e.hub, assets), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = e.srv.Serve(ln) }()
 
-	e.url = fmt.Sprintf("http://127.0.0.1:%d/?token=%s", ln.Addr().(*net.TCPAddr).Port, token)
+	// Keep the bearer capability out of HTTP request URLs and server logs. The
+	// frontend reads the fragment and sends it in Authorization headers.
+	e.url = fmt.Sprintf("http://127.0.0.1:%d/#token=%s", ln.Addr().(*net.TCPAddr).Port, token)
 	eng = e
 	return e.url, nil
 }
@@ -147,6 +164,7 @@ func Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = e.srv.Shutdown(ctx)
+	e.svc.Close()
 	e.cancel()
 }
 
@@ -159,7 +177,9 @@ func SetListener(l Listener) {
 		e.mu.Unlock()
 		e.notifyActive()
 		if l != nil {
-			l.OnMultiLinkChanged(e.m.Settings().MultiLink)
+			s := e.m.Settings()
+			l.OnMultiLinkChanged(s.MultiLink)
+			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent, s.AllowVPN)
 		}
 	}
 }
@@ -168,15 +188,41 @@ func SetListener(l Listener) {
 // [{"id":"net-123","name":"wlan0","label":"Wi-Fi","kind":"wifi","handle":123,"addrs":["…"]}].
 // Go can't enumerate Android networks itself, and binds sockets by handle.
 func SetLinks(linksJSON string) error {
-	var ls []links.Link
-	if err := json.Unmarshal([]byte(linksJSON), &ls); err != nil {
+	return SetNetworkSnapshot(linksJSON, "unknown")
+}
+
+// SetNetworkSnapshot receives routes and a separate, display-only radio observation.
+func SetNetworkSnapshot(linksJSON, cellular string) error {
+	ls, err := decodeLinksSnapshot(linksJSON)
+	if err != nil {
 		return err
 	}
-	links.SetProvided(ls)
+	switch cellular {
+	case "unknown", "standby", "connecting", "disconnected", "policy-blocked":
+	default:
+		return errors.New("invalid Android cellular observation")
+	}
+	links.SetAndroidSnapshot(ls, cellular)
 	if e := current(); e != nil {
 		e.hub.Emit("links", ls)
 	}
 	return nil
+}
+
+func decodeLinksSnapshot(raw string) ([]links.Link, error) {
+	var ls []links.Link
+	if err := json.Unmarshal([]byte(raw), &ls); err != nil {
+		return nil, fmt.Errorf("invalid Android network snapshot: %w", err)
+	}
+	if ls == nil {
+		return nil, errors.New("Android network snapshot must be an array")
+	}
+	for _, link := range ls {
+		if link.ID == "" || link.Handle == 0 {
+			return nil, errors.New("Android network snapshot contains an invalid link")
+		}
+	}
+	return ls, nil
 }
 
 // OpenURLs hands shared text (from the Android share sheet) to the UI. Links
@@ -236,11 +282,40 @@ func ActiveCount() int {
 // CompletedPath returns the file path of a finished download, or "".
 func CompletedPath(id string) string {
 	if e := current(); e != nil {
-		if p, err := e.svc.CompletedPath(id); err == nil {
-			return p
+		if j, ok := e.m.Job(id); ok && j.Status == core.StatusCompleted {
+			return j.Path()
 		}
 	}
 	return ""
+}
+
+// CompletedIDs returns the IDs eligible for retrying a native export.
+func CompletedIDs() string {
+	ids := make([]string, 0)
+	if e := current(); e != nil {
+		for _, j := range e.m.Snapshot().Jobs {
+			if j.Status == core.StatusCompleted && j.ExportPending {
+				ids = append(ids, j.ID)
+			}
+		}
+	}
+	data, _ := json.Marshal(ids)
+	return string(data)
+}
+
+func wantsCellular(s core.Settings) bool {
+	if len(s.Links) == 0 {
+		return s.MultiLink
+	}
+	for _, id := range s.Links {
+		if id == "kind:cellular" {
+			return true
+		}
+		if link, ok := links.Find(id); ok && link.Kind == links.Cellular {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- internals ----------
@@ -292,22 +367,40 @@ func (x events) Emit(name string, data any) {
 		if list, ok := data.([]core.Progress); ok {
 			var speed float64
 			var done, total int64
+			var active int
+			allSizesKnown := true
 			for _, p := range list {
+				if !p.Status.IsActive() {
+					continue
+				}
+				active++
 				speed += p.Speed
 				done += p.Downloaded
 				if p.Size > 0 {
 					total += p.Size
+				} else {
+					allSizesKnown = false
 				}
 			}
-			l.OnProgress(len(list), int64(speed), done, total)
+			if !allSizesKnown {
+				total = 0 // An aggregate percentage is undefined if any size is unknown.
+			}
+			l.OnProgress(active, int64(speed), done, total)
 		}
 	case core.EventDone:
 		if j, ok := data.(core.Job); ok {
-			l.OnDownloadComplete(j.Filename, j.Path(), j.BatchID != "")
+			l.OnDownloadComplete(j.ID, j.Filename, j.Path(), j.BatchID != "")
+		}
+	case core.EventDeleteExport:
+		if ids, ok := data.([]string); ok {
+			for _, id := range ids {
+				l.OnDeleteExport(id)
+			}
 		}
 	case core.EventSettings:
 		if s, ok := data.(core.Settings); ok {
 			l.OnMultiLinkChanged(s.MultiLink)
+			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent, s.AllowVPN)
 		}
 	}
 	if name == core.EventJob || name == core.EventProgress || name == core.EventRemoved {

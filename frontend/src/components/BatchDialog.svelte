@@ -5,7 +5,6 @@
   import Icon from './Icon.svelte'
   import FileTile from './FileTile.svelte'
   import Toggle from './Toggle.svelte'
-  import ProxySelect from './ProxySelect.svelte'
   import { store } from '../lib/store.svelte'
   import { api } from '../lib/api'
   import { bytes, ext, host } from '../lib/format'
@@ -39,14 +38,11 @@
   let exts = new SvelteSet<string>()
   let query = $state('')
   let name = $state('')
-  let dir = $state(store.settings.downloadDir)
-  let subfolder = $state(true)
   let template = $state('')
   let maxParallel = $state(store.settings.maxActive)
   let connections = $state(store.settings.defaultConnections)
   let sequential = $state(false)
   let paused = $state(false)
-  let proxy = $state('')
   let submitting = $state(false)
   let session = ''
   let unsub: (() => void) | null = null
@@ -106,14 +102,13 @@
     step = 'review'
   }
 
-  // Probe (again) whenever the review step opens or the proxy choice changes.
+  // Probe again whenever the review step opens.
   $effect(() => {
     if (step !== 'review') return
-    const via = proxy
-    untrack(() => probeAll(via))
+    untrack(probeAll)
   })
 
-  function probeAll(via: string) {
+  function probeAll() {
     for (const it of items) {
       it.status = 'pending'
       it.error = undefined
@@ -137,7 +132,7 @@
         it.resumable = r.resumable
       }
     })
-    api.probeMany(mine, items.map((i) => i.url), via)
+    api.probeMany(mine, items.map((i) => i.url))
   }
   onDestroy(() => unsub?.())
 
@@ -221,16 +216,6 @@
     else visible.forEach((i) => unchecked.delete(i))
   }
 
-  function destination(): string {
-    const base = dir.replace(/\/+$/, '')
-    if (!subfolder || !name.trim()) return base
-    return `${base}/${name.trim().replaceAll('/', '_')}`
-  }
-
-  async function browse() {
-    const d = await store.run(api.chooseDirectory(dir))
-    if (d) dir = d
-  }
 
   async function submit() {
     if (!chosen.length || submitting) return
@@ -256,12 +241,10 @@
     const b = await store.run(
       api.createBatch({
         name: name.trim(),
-        dir: destination(),
         maxParallel: Math.max(1, maxParallel),
         sequential,
         connections,
         paused,
-        proxy,
         items: reqItems,
       }),
       'Could not create batch',
@@ -369,18 +352,10 @@
         <input id="b-name" class="field" bind:value={name} spellcheck="false" />
       </div>
       <div>
-        <label class="label" for="b-dir">Save to</label>
-        <div class="flex gap-2">
-          <input id="b-dir" class="field font-mono text-[12px]" bind:value={dir} spellcheck="false" />
-          {#if api.kind === 'desktop'}<button class="btn btn-outline h-9 shrink-0 px-2.5" onclick={browse} title="Browse"><Icon name="folder" size={14} /></button>{/if}
-        </div>
+        <span class="label">Public destination</span>
+        <p class="text-base">{api.destination()}</p>
       </div>
     </div>
-    <label class="mt-2 flex w-fit cursor-pointer items-center gap-2 text-[12px] text-fg-3">
-      <input type="checkbox" bind:checked={subfolder} class="accent-[var(--accent)]" />
-      Put files in a subfolder named after the batch
-      {#if subfolder && name.trim()}<span class="truncate font-mono text-fg-2">→ {destination()}</span>{/if}
-    </label>
 
     <!-- filters -->
     <div class="mt-4 flex flex-wrap items-center gap-2">
@@ -487,10 +462,6 @@
             <label class="label" for="b-con">Connections each</label>
             <input id="b-con" type="number" min="1" max="32" class="field h-8 num" bind:value={connections} />
           </div>
-        </div>
-        <div>
-          <label class="label" for="b-proxy">Connect through</label>
-          <ProxySelect id="b-proxy" bind:value={proxy} />
         </div>
         <Toggle bind:checked={sequential} label="One at a time, in order" />
         <Toggle bind:checked={paused} label="Add paused" />

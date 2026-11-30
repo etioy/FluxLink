@@ -2,6 +2,6 @@
 -keep class go.** { *; }
 -keep class admmobile.** { *; }
 # Methods exposed to the WebView.
--keepclassmembers class io.github.adm.MainActivity$Bridge {
+-keepclassmembers class com.fluxlink.downloader.MainActivity$Bridge {
     @android.webkit.JavascriptInterface <methods>;
 }

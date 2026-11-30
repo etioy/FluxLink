@@ -167,7 +167,7 @@ func TestSegmentedDownload(t *testing.T) {
 }
 
 func TestWorkStealingSplitsLargestSegment(t *testing.T) {
-	r := newRunner(nil, "x")
+	r := newRunner(nil, &Job{ID: "x"})
 	big := &Segment{Start: 0, End: 10<<20 - 1, Done: 2 << 20}
 	small := &Segment{Start: 10 << 20, End: 11<<20 - 1}
 	r.segs = []*Segment{big, small}
@@ -238,6 +238,43 @@ func TestPauseResume(t *testing.T) {
 	m.Resume([]string{j.ID})
 	waitStatus(t, m, j.ID, StatusCompleted, 30*time.Second)
 	checkFile(t, filepath.Join(dir, "p.bin"), data)
+}
+
+func TestStalledResponseCanBeDeletedWithoutBlocking(t *testing.T) {
+	data := randomData(2 << 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("ETag", `"stall"`)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	m, _, cancel := newTestManager(t)
+	defer cancel()
+	j, err := m.Add(AddRequest{URL: srv.URL + "/stall.bin", Connections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, m, j.ID, StatusDownloading, 5*time.Second)
+	done := make(chan struct{})
+	go func() { m.Remove([]string{j.ID}, true); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delete blocked on stalled response")
+	}
+	if len(m.Snapshot().Jobs) != 0 {
+		t.Fatal("stalled job remained after delete")
+	}
 }
 
 func TestRetriesTransientErrors(t *testing.T) {

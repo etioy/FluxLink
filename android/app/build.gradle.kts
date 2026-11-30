@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -16,16 +17,16 @@ val keystoreProps = Properties().apply {
 }
 
 android {
-    namespace = "io.github.adm"
+    namespace = "com.fluxlink.downloader"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.github.adm"
+        applicationId = "com.fluxlink.downloader"
         minSdk = 26
         targetSdk = 35
         // Release builds pass these from the git tag (see scripts/build-android.sh).
-        versionCode = (project.findProperty("admVersionCode") as String?)?.toInt() ?: 1
-        versionName = (project.findProperty("admVersionName") as String?) ?: "0.0.0-dev"
+        versionCode = (project.findProperty("fluxlinkVersionCode") as String?)?.toInt() ?: 13
+        versionName = (project.findProperty("fluxlinkVersionName") as String?) ?: "1.0.0"
     }
 
     signingConfigs {
@@ -43,7 +44,7 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -52,8 +53,9 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
+            val arm64Only = providers.gradleProperty("fluxlinkArm64Only").orNull == "true"
+            if (arm64Only) include("arm64-v8a") else include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = !arm64Only
         }
     }
 
@@ -61,8 +63,20 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
+}
+
+tasks.configureEach {
+    if (name.contains("Release", ignoreCase = true) &&
+        (name.startsWith("assemble") || name.startsWith("bundle") || name.startsWith("package")) &&
+        keystoreProps.isEmpty()
+    ) {
+        doFirst { throw GradleException("Release signing is not configured; refusing debug-signing fallback") }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

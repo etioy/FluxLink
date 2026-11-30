@@ -8,7 +8,7 @@
 <div class="pointer-events-none fixed right-3 bottom-24 left-3 z-50 flex flex-col gap-2 sm:left-auto sm:w-[340px] md:right-4 md:bottom-12" aria-live="polite">
   {#each store.toasts as t (t.id)}
     <div
-      class="pointer-events-auto flex items-start gap-3 rounded-xl border border-line bg-surface p-3 shadow-card"
+      class="flux-toast pointer-events-auto flex items-start gap-3 p-3"
       animate:flip={{ duration: 200 }}
       in:fly={{ y: 12, duration: 200 }}
       out:fade={{ duration: 150 }}

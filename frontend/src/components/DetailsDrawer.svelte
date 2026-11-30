@@ -38,7 +38,7 @@
 
 {#if job}
   <aside
-    class="fixed inset-y-0 right-0 z-30 flex w-full shrink-0 flex-col border-l border-line bg-panel shadow-card sm:max-w-[400px] lg:static lg:w-[360px] lg:shadow-none"
+    class="details-sheet fixed inset-y-0 right-0 z-30 flex w-full shrink-0 flex-col border-l border-line bg-panel shadow-card sm:max-w-[400px] lg:static lg:w-[360px] lg:shadow-none"
     style="padding-top: var(--inset-top); padding-bottom: var(--inset-bottom)"
     transition:fly={{ x: 40, duration: 200, easing: cubicOut }}
     aria-label="Download details"
@@ -86,7 +86,7 @@
         {/if}
       </div>
 
-      <div class="grid grid-cols-3 gap-2">
+      <div class="detail-metrics grid grid-cols-3 gap-2">
         {#each [['Speed', isRunning(job.status) ? speed(sp) : '—'], ['Time left', isRunning(job.status) ? eta(job.size - job.downloaded, sp) : '—'], ['Connections', isRunning(job.status) ? `${store.conns[job.id] ?? 0} / ${job.connections}` : String(job.connections)]] as [k, v] (k)}
           <div class="rounded-xl border border-line bg-surface px-3 py-2.5">
             <div class="text-[11px] text-fg-3">{k}</div>
@@ -95,7 +95,7 @@
         {/each}
       </div>
 
-      <!-- connections (multi-link / proxy) -->
+      <!-- Per-network connection statistics. -->
       {#if paths.length}
         <div>
           <h3 class="mb-2 text-[12px] font-semibold text-fg-2">Connections</h3>
@@ -169,10 +169,6 @@
         {@render row('Saved to', `${job.dir}/${job.filename}`, 'path')}
         {@render row('Source', job.url, 'url')}
         {#if job.finalUrl && job.finalUrl !== job.url}{@render row('Redirected to', job.finalUrl, 'final')}{/if}
-        <div>
-          <dt class="text-fg-3">Connects through</dt>
-          <dd class="mt-0.5 text-fg-2">{store.proxyName(job.proxy)}</dd>
-        </div>
         <div class="grid grid-cols-2 gap-2.5">
           <div>
             <dt class="text-fg-3">Resumable</dt>
@@ -198,11 +194,10 @@
     </div>
 
     <footer class="grid grid-cols-2 gap-2 border-t border-line p-3">
-      {#if job.status === 'completed' && api.fileURL(job.id)}
-        <a class="btn btn-primary col-span-2" href={api.fileURL(job.id)} download><Icon name="download" size={14} />Save to this computer</a>
-      {:else if job.status === 'completed'}
+      {#if job.status === 'completed'}
         <button class="btn btn-primary" onclick={() => api.openFile(job.id)}><Icon name="external" size={14} />Open</button>
-        <button class="btn btn-outline" onclick={() => api.showInFolder(job.id)}><Icon name="folder" size={14} />Show in folder</button>
+        <button class="btn btn-outline" onclick={() => api.exportFile(job.id)}>Export</button>
+        <button class="btn btn-outline" onclick={() => api.showDownloads()}><Icon name="folder" size={14} />Show downloads</button>
       {:else if job.status === 'failed'}
         <button class="btn btn-primary" onclick={() => store.resume([job.id])}><Icon name="retry" size={14} />Retry</button>
         <button class="btn btn-outline" onclick={() => copy(curl(), 'curl')}>

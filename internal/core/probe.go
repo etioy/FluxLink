@@ -79,7 +79,7 @@ func doProbe(ctx context.Context, client *http.Client, method, u string, headers
 	if err != nil {
 		return nil, err
 	}
-	applyHeaders(req, headers)
+	applyHeadersForURL(req, headers, u)
 	if ranged {
 		req.Header.Set("Range", "bytes=0-0")
 	}
@@ -87,8 +87,17 @@ func doProbe(ctx context.Context, client *http.Client, method, u string, headers
 }
 
 func applyHeaders(req *http.Request, headers map[string]string) {
+	applyHeadersForURL(req, headers, req.URL.String())
+}
+
+func applyHeadersForURL(req *http.Request, headers map[string]string, base string) {
 	for k, v := range headers {
 		req.Header.Set(k, v)
+	}
+	if baseURL, err := url.Parse(base); err == nil && !sameOrigin(baseURL, req.URL) {
+		for _, name := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+			req.Header.Del(name)
+		}
 	}
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", DefaultUserAgent)

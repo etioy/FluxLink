@@ -5,22 +5,20 @@
   import Icon from './Icon.svelte'
   import FileTile from './FileTile.svelte'
   import Toggle from './Toggle.svelte'
-  import ProxySelect from './ProxySelect.svelte'
   import { store } from '../lib/store.svelte'
   import { api } from '../lib/api'
   import { bytes, host } from '../lib/format'
   import { filenameFromURL } from '../lib/batchutil'
   import type { ProbeResult } from '../lib/types'
 
-  type Initial = { url?: string; filename?: string; size?: number; headers?: Record<string, string>; fromBrowser?: boolean }
+  type Initial = { url?: string; filename?: string; size?: number; headers?: Record<string, string> }
   let { initial = {} }: { initial?: Initial } = $props()
-  // Values come from where the dialog was opened (e.g. the browser extension).
+  // Explicit initial request options from the caller; no browser session capture.
   const init = untrack(() => initial)
 
   let url = $state(init.url ?? '')
   let filename = $state(init.filename ?? '')
   let nameTouched = $state(!!init.filename)
-  let dir = $state(store.settings.downloadDir)
   let connections = $state(store.settings.defaultConnections)
   let paused = $state(false)
   let advanced = $state(false)
@@ -28,7 +26,6 @@
   let cookie = $state(init.headers?.['Cookie'] ?? '')
   let userAgent = $state(init.headers?.['User-Agent'] ?? '')
   let extra = $state('')
-  let proxy = $state('')
 
   let probe = $state<ProbeResult | null>(null)
   let probing = $state(false)
@@ -52,7 +49,6 @@
   // Debounced probe whenever the URL changes.
   $effect(() => {
     const u = url.trim()
-    const via = proxy
     probe = null
     if (!valid) return
     untrack(() => {
@@ -62,7 +58,7 @@
     probing = true
     const t = setTimeout(async () => {
       try {
-        const r = await api.probe(u, headers(), via)
+        const r = await api.probe(u, headers())
         if (my !== seq) return
         probe = r
         if (!nameTouched && r.filename) filename = r.filename
@@ -77,12 +73,6 @@
 
   function close() {
     store.addOpen = null
-    store.nextIncoming()
-  }
-
-  async function browse() {
-    const d = await store.run(api.chooseDirectory(dir))
-    if (d) dir = d
   }
 
   async function submit() {
@@ -92,17 +82,17 @@
       api.addDownload({
         url: url.trim(),
         filename: filename.trim(),
-        dir,
         connections: probe && !probe.resumable ? 1 : connections,
         headers: headers(),
         paused,
-        proxy,
         size: probe?.size && probe.size > 0 ? probe.size : (init.size ?? 0),
       }),
       'Could not add download',
     )
     submitting = false
     if (j) {
+      store.jobs[j.id] ??= j
+      store.search = ''
       close()
       store.filter = { kind: 'all' }
     }
@@ -110,10 +100,8 @@
 </script>
 
 <Modal
-  title={init.fromBrowser ? 'Download from your browser' : 'New download'}
-  subtitle={init.fromBrowser
-    ? 'Caught by the ADM extension. Your browser session (cookies, referrer) comes along.'
-    : "Paste a link. We'll check it before starting."}
+  title="New download"
+  subtitle="Paste a link. We'll check it before starting."
   onclose={close}
 >
   <form
@@ -166,11 +154,8 @@
     {/if}
 
     <div>
-      <label class="label" for="add-dir">Save to</label>
-      <div class="flex gap-2">
-        <input id="add-dir" class="field font-mono text-[12.5px]" bind:value={dir} spellcheck="false" />
-        {#if api.kind === 'desktop'}<button type="button" class="btn btn-outline h-9 shrink-0" onclick={browse}><Icon name="folder" size={14} />Browse</button>{/if}
-      </div>
+      <span class="label">Public destination</span>
+      <p class="text-base">{api.destination()}</p>
     </div>
 
     <div>
@@ -189,11 +174,6 @@
       />
     </div>
 
-    <div>
-      <label class="label" for="add-proxy">Connect through</label>
-      <ProxySelect id="add-proxy" bind:value={proxy} />
-    </div>
-
     <Toggle bind:checked={paused} label="Add paused" hint="Queue it without starting" />
 
     <div class="border-t border-line pt-3">
@@ -209,7 +189,7 @@
           </div>
           <div>
             <label class="label" for="add-ua">User agent</label>
-            <input id="add-ua" class="field" bind:value={userAgent} placeholder="Default (browser-like)" spellcheck="false" />
+            <input id="add-ua" class="field" bind:value={userAgent} placeholder="Default" spellcheck="false" />
           </div>
           <div class="sm:col-span-2">
             <label class="label" for="add-cookie">Cookie</label>

@@ -1,6 +1,6 @@
 import { SvelteSet } from 'svelte/reactivity'
 import { api } from './api'
-import type { AppInfo, Batch, ExternalDownload, Job, NetLink, PathStat, Progress, Settings, Status, UpdateInfo } from './types'
+import type { AppInfo, Batch, CellularObservation, Job, LinkKind, NetLink, PathStat, Progress, Settings, Status } from './types'
 
 export type Filter =
   | { kind: 'all' }
@@ -45,33 +45,25 @@ class AppStore {
     speedLimit: 0,
     maxRetries: 6,
     perHostLimit: 16,
+    globalConnectionLimit: 32,
     userAgent: '',
     theme: 'system',
     categorizeByType: false,
-    clipboardWatch: false,
-    notifyOnComplete: true,
-    proxies: [],
-    subscriptions: [],
-    defaultProxy: '',
-    proxyBypass: ['localhost', '<local>'],
-    multiLink: false,
-    links: [],
-    autostart: false,
-    onboarded: true,
-    noUpdateCheck: false,
+    multiLink: true,
+    links: ['kind:wifi', 'kind:cellular'],
+    cellularConsent: true,
+    allowVpn: false,
   })
   app = $state<AppInfo | null>(null)
-  update = $state<UpdateInfo | null>(null)
-  /** null when idle; bytes while downloading an update. */
-  updateProgress = $state<{ done: number; total: number } | null>(null)
-  onboardingOpen = $state(false)
   /** The device's network connections (refreshed by the Network panel). */
   links = $state<NetLink[]>([])
+  cellular = $state<CellularObservation>('unknown')
+  private linkRequest = 0
   /** Live per-route stats for each running download. */
   paths = $state<Record<string, PathStat[]>>({})
   speed = $state<Record<string, number>>({})
   conns = $state<Record<string, number>>({})
-  history = $state<number[]>(Array(HISTORY).fill(0))
+  history = $state<number[]>([])
   loaded = $state(false)
   online = $state(true)
 
@@ -83,10 +75,8 @@ class AppStore {
   /** Sidebar drawer on narrow screens. */
   navOpen = $state(false)
 
-  /** The add dialog; from the browser it arrives with filename, size and session headers. */
-  addOpen = $state<{ url?: string; filename?: string; size?: number; headers?: Record<string, string>; fromBrowser?: boolean } | null>(null)
-  /** Browser downloads waiting while the add dialog is busy. */
-  incoming = $state<ExternalDownload[]>([])
+  /** The add dialog, optionally initialized with an explicit URL and request options. */
+  addOpen = $state<{ url?: string; filename?: string; size?: number; headers?: Record<string, string> } | null>(null)
   batchOpen = $state<{ text?: string; tab?: 'paste' | 'pattern' | 'import' } | null>(null)
   settingsOpen = $state(false)
   networkOpen = $state(false)
@@ -106,15 +96,24 @@ class AppStore {
     return out
   })
 
+  linkConnections = $derived.by(() => {
+    const out: Record<string, number> = {}
+    for (const list of Object.values(this.paths)) for (const p of list) out[p.id] = (out[p.id] ?? 0) + p.conns
+    return out
+  })
+
+  bandStats = $derived.by(() => {
+    const out: Partial<Record<LinkKind, { speed: number; conns: number }>> = {}
+    for (const list of Object.values(this.paths)) for (const p of list) {
+      const band = (out[p.kind as LinkKind] ??= { speed: 0, conns: 0 })
+      band.speed += p.speed
+      band.conns += p.conns
+    }
+    return out
+  })
+
   /** Links that multi-link downloads will use right now. */
   activeLinks = $derived(this.settings.multiLink ? this.links.filter((l) => l.enabled) : [])
-
-  proxyName(choice: string | undefined): string {
-    const c = choice || this.settings.defaultProxy
-    if (!c || c === 'direct') return 'Direct'
-    if (c === 'system') return 'System proxy'
-    return this.settings.proxies?.find((p) => p.id === c)?.name ?? 'Missing proxy'
-  }
 
   counts = $derived.by(() => {
     const c: StatusCounts = { all: 0, active: 0, queued: 0, paused: 0, completed: 0, failed: 0 }
@@ -196,8 +195,9 @@ class AppStore {
 
   // ---------- lifecycle ----------
   /** Replaces all state with a fresh snapshot from the engine. */
-  async resync() {
-    const st = await api.getState()
+  async resync(signal: AbortSignal) {
+    const st = await api.getState(signal)
+    signal.throwIfAborted()
     const jobs: Record<string, Job> = {}
     for (const j of st.jobs) jobs[j.id] = j
     this.jobs = jobs
@@ -207,15 +207,15 @@ class AppStore {
     this.settings = st.settings
     this.speed = {}
     this.conns = {}
+    this.paths = {}
     this.loaded = true
   }
 
   async init() {
-    await this.resync()
     api.on('connection:lost', () => (this.online = false))
     api.on('connection:restored', () => {
       this.online = true
-      this.resync()
+      this.refreshLinks()
     })
 
     api.on('job', (j: Job) => {
@@ -223,6 +223,10 @@ class AppStore {
       if (j.status !== 'downloading' && j.status !== 'probing') {
         delete this.speed[j.id]
         delete this.conns[j.id]
+        delete this.paths[j.id]
+        if (Object.keys(this.speed).length === 0 && this.history.at(-1)) {
+          this.history = [...this.history.slice(1 - HISTORY), 0]
+        }
       }
     })
     api.on('progress', (list: Progress[]) => {
@@ -230,7 +234,9 @@ class AppStore {
       for (const p of list) {
         live.add(p.id)
         const j = this.jobs[p.id]
-        if (!j) continue
+        if (!j) throw new Error('Download missing from snapshot') // Reconnect and fetch the complete job.
+        if (p.status !== 'downloading') continue
+        j.status = p.status
         j.downloaded = p.downloaded
         if (p.size > 0) j.size = p.size
         j.segments = p.segments
@@ -241,12 +247,15 @@ class AppStore {
       }
       for (const k of Object.keys(this.speed)) if (!live.has(k)) delete this.speed[k]
       for (const k of Object.keys(this.paths)) if (!live.has(k)) delete this.paths[k]
-      this.history = [...this.history.slice(1), list.reduce((a, p) => a + p.speed, 0)]
+      for (const k of Object.keys(this.conns)) if (!live.has(k)) delete this.conns[k]
+      this.history = [...this.history.slice(1 - HISTORY), this.totalSpeed]
     })
     api.on('jobs:removed', (ids: string[]) => {
       for (const i of ids) {
         delete this.jobs[i]
         delete this.speed[i]
+        delete this.paths[i]
+        delete this.conns[i]
         this.selected.delete(i)
         if (this.detailsId === i) this.detailsId = null
       }
@@ -277,72 +286,27 @@ class AppStore {
       else this.batchOpen = { text: urls.join('\n') }
     }
     api.on('external:urls', openUrls)
-    api.pendingURLs().then(openUrls).catch(() => {})
-    api.on('external:download', (d: ExternalDownload) => this.fromBrowser(d))
-    api.pendingDownloads().then((ds) => ds?.forEach((d) => this.fromBrowser(d))).catch(() => {})
-
-    // App info, first-run questions and update notices.
-    api.appInfo().then((info) => {
-      this.app = info
-      if (info.shell === 'desktop' && !this.settings.onboarded) this.onboardingOpen = true
-    }).catch(() => {})
-    api.on('update:available', (u: UpdateInfo) => {
-      this.update = u
-      this.toast('info', `ADM ${u.release?.version} is available`, 'See Settings → About to update', {
-        label: 'Details',
-        run: () => (this.settingsOpen = true),
-      })
+    api.startEvents((signal) => this.resync(signal))
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') api.reconnectEvents()
     })
-    api.on('update:progress', (p: { done: number; total: number }) => (this.updateProgress = p))
-    api.on('clipboard:url', (url: string) => {
-      this.toast('info', 'Link copied', url, { label: 'Download', run: () => (this.addOpen = { url }) })
-    })
-    // Idle heartbeat so the speed graph decays to zero when nothing runs.
-    setInterval(() => {
-      if (Object.keys(this.speed).length === 0 && this.history[this.history.length - 1] !== 0) {
-        this.history = [...this.history.slice(1), 0]
-      }
-    }, 400)
-  }
+    this.run(api.pendingURLs().then(openUrls), 'Could not receive shared links')
 
-  /** A download caught by the browser extension: show it in the add dialog. */
-  fromBrowser(d: ExternalDownload) {
-    if (this.addOpen) {
-      this.incoming = [...this.incoming, d]
-      return
-    }
-    const headers: Record<string, string> = {}
-    if (d.referrer) headers['Referer'] = d.referrer
-    if (d.cookies) headers['Cookie'] = d.cookies
-    if (d.userAgent) headers['User-Agent'] = d.userAgent
-    this.addOpen = { url: d.url, filename: d.filename, size: d.size, headers, fromBrowser: true }
-  }
-
-  /** Called when the add dialog closes: show the next waiting browser download. */
-  nextIncoming() {
-    const [next, ...rest] = this.incoming
-    this.incoming = rest
-    if (next) setTimeout(() => this.fromBrowser(next), 150)
-  }
-
-  async checkUpdate(): Promise<UpdateInfo | undefined> {
-    const u = await this.run(api.checkUpdate(), 'Could not check for updates')
-    if (u) this.update = u
-    return u
-  }
-
-  async installUpdate() {
-    this.updateProgress = { done: 0, total: this.update?.asset?.size ?? 0 }
-    const ok = await this.run(api.installUpdate().then(() => true), 'Update failed')
-    if (!ok) this.updateProgress = null
-    else if (this.app?.shell !== 'desktop') this.updateProgress = null
+    // Local app version and source attribution.
+    this.run(
+      api.appInfo().then((info) => {
+        this.app = info
+      }),
+      'Could not load application information',
+    )
   }
 
   async refreshLinks() {
-    try {
-      this.links = (await api.listLinks()) ?? []
-    } catch {
-      /* older backend */
+    const request = ++this.linkRequest
+    const status = await this.run(api.networkStatus(), 'Could not refresh network connections')
+    if (status && request === this.linkRequest) {
+      this.links = status.links
+      this.cellular = status.cellular
     }
   }
 
@@ -373,7 +337,11 @@ class AppStore {
     return this.run(api.pause(ids))
   }
   resume(ids: string[]) {
-    return this.run(api.resume(ids))
+    return this.run(api.resume(ids).then(() => {
+      if (this.filter.kind === 'status' && ['paused', 'failed', 'queued'].includes(this.filter.status)) {
+        this.filter = { kind: 'all' }
+      }
+    }))
   }
   toggle(j: Job) {
     return isRunning(j.status) || j.status === 'queued' ? this.pause([j.id]) : this.resume([j.id])

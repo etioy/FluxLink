@@ -6,12 +6,12 @@
 # Output: build/bin/adm-android-*.apk
 #
 # Usage: scripts/build-android.sh [debug|release]      (default: debug)
-#   VERSION=1.2.3 stamps the version (default: 0.0.0-dev).
+#   VERSION=1.2.3 stamps the version (default: 1.0.0).
 # Needs the tools from scripts/setup-android-tools.sh.
 set -euo pipefail
 
 variant="${1:-debug}"
-version="${VERSION:-0.0.0-dev}"
+version="${VERSION:-1.0.0}"
 IFS=. read -r vmaj vmin vpat <<<"${version%%-*}"
 version_code=$(( ${vmaj:-0} * 10000 + ${vmin:-0} * 100 + ${vpat:-0} ))
 (( version_code > 0 )) || version_code=1
@@ -47,7 +47,7 @@ if [[ ! -x ./gradlew ]]; then
 fi
 echo "sdk.dir=$ANDROID_HOME" > local.properties
 task="assemble${variant^}"
-./gradlew "$task" --no-daemon -PadmVersionName="$version" -PadmVersionCode="$version_code"
+./gradlew "$task" --no-daemon -PfluxlinkVersionName="$version" -PfluxlinkVersionCode="$version_code"
 
 mkdir -p "$root/build/bin"
 for apk in app/build/outputs/apk/"$variant"/*.apk; do

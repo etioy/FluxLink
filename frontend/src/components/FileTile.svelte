@@ -11,7 +11,7 @@
     documents: 'bg-[#3b82f6]/15 text-[#60a5fa]',
     images: 'bg-[#10b981]/15 text-[#34d399]',
     programs: 'bg-[#06b6d4]/15 text-[#22d3ee]',
-    other: 'bg-surface-3 text-fg-2',
+    other: 'file-tile-neutral',
   }
 </script>
 

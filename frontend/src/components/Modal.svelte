@@ -13,13 +13,6 @@
     footer,
   }: { title: string; subtitle?: string; width?: string; onclose: () => void; children: Snippet; footer?: Snippet } = $props()
 
-  let panel: HTMLDivElement
-
-  $effect(() => {
-    const el = panel.querySelector<HTMLElement>('[autofocus], input, textarea, button.btn-primary')
-    el?.focus()
-  })
-
   function onkeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.stopPropagation()
@@ -29,22 +22,21 @@
 </script>
 
 <div
-  class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[var(--overlay)] backdrop-blur-[3px] sm:px-4 sm:pt-[9vh] sm:pb-8"
+  class="fixed inset-0 z-50 flex items-end justify-center overflow-y-auto bg-[var(--overlay)] sm:items-center sm:px-4"
   transition:fade={{ duration: 140 }}
   onmousedown={(e) => e.target === e.currentTarget && onclose()}
   {onkeydown}
   role="presentation"
 >
   <div
-    bind:this={panel}
-    class="flex min-h-full w-full {width} flex-col border-line bg-surface shadow-card sm:min-h-0 sm:rounded-2xl sm:border"
+    class="flux-sheet flex w-full {width} flex-col"
     style="padding-top: var(--inset-top); padding-bottom: var(--inset-bottom)"
     transition:scale={{ start: 0.97, duration: 180, easing: cubicOut }}
     role="dialog"
     aria-modal="true"
     aria-label={title}
   >
-    <header class="flex items-start justify-between gap-4 px-4 pt-5 pb-3 sm:px-5">
+    <header class="sheet-header flex items-start justify-between gap-4 px-4 pt-4 pb-3 sm:px-5">
       <div>
         <h2 class="text-[15px] font-semibold tracking-[-0.01em] text-fg">{title}</h2>
         {#if subtitle}<p class="mt-0.5 text-[12.5px] text-fg-3">{subtitle}</p>{/if}
@@ -55,7 +47,7 @@
       {@render children()}
     </div>
     {#if footer}
-      <footer class="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t border-line bg-surface px-4 py-3 sm:static sm:rounded-b-2xl sm:bg-surface-2/60 sm:px-5">
+      <footer class="sheet-footer sticky bottom-0 flex flex-wrap items-center justify-end gap-2 px-4 py-3 sm:static sm:px-5">
         {@render footer()}
       </footer>
     {/if}

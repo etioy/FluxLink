@@ -23,8 +23,7 @@ type Segment struct {
 	Start int64 `json:"start"`
 	End   int64 `json:"end"`
 	Done  int64 `json:"done"`
-	// Path is the connection route (network link / proxy) currently or last
-	// used for this segment; empty for the default route.
+	// Path is the network link currently or last used for this segment.
 	Path string `json:"path,omitempty"`
 }
 
@@ -32,32 +31,31 @@ func (s Segment) Remaining() int64 { return s.End - s.Start + 1 - s.Done }
 
 // Job is a single file download. Jobs that belong to a batch carry BatchID.
 type Job struct {
-	ID           string            `json:"id"`
-	BatchID      string            `json:"batchId,omitempty"`
-	URL          string            `json:"url"`
-	FinalURL     string            `json:"finalUrl,omitempty"`
-	Filename     string            `json:"filename"`
-	Dir          string            `json:"dir"`
-	Category     string            `json:"category"`
-	Size         int64             `json:"size"` // -1 when unknown
-	Downloaded   int64             `json:"downloaded"`
-	Status       Status            `json:"status"`
-	Error        string            `json:"error,omitempty"`
-	Resumable    bool              `json:"resumable"`
-	SingleConn   bool              `json:"singleConn,omitempty"` // server lies about ranges
-	Probed       bool              `json:"probed"`
-	ETag         string            `json:"etag,omitempty"`
-	LastModified string            `json:"lastModified,omitempty"`
-	ContentType  string            `json:"contentType,omitempty"`
-	Connections  int               `json:"connections"`
-	Segments     []Segment         `json:"segments"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	// Proxy is "" (use the default), "direct", "system", or a profile ID.
-	Proxy       string `json:"proxy,omitempty"`
-	Position    int    `json:"position"`
-	Retries     int    `json:"retries"`
-	CreatedAt   int64  `json:"createdAt"`
-	CompletedAt int64  `json:"completedAt,omitempty"`
+	ID            string            `json:"id"`
+	BatchID       string            `json:"batchId,omitempty"`
+	URL           string            `json:"url"`
+	FinalURL      string            `json:"finalUrl,omitempty"`
+	Filename      string            `json:"filename"`
+	Dir           string            `json:"dir"`
+	Category      string            `json:"category"`
+	Size          int64             `json:"size"` // -1 when unknown
+	Downloaded    int64             `json:"downloaded"`
+	Status        Status            `json:"status"`
+	Error         string            `json:"error,omitempty"`
+	Resumable     bool              `json:"resumable"`
+	SingleConn    bool              `json:"singleConn,omitempty"` // server lies about ranges
+	Probed        bool              `json:"probed"`
+	ETag          string            `json:"etag,omitempty"`
+	LastModified  string            `json:"lastModified,omitempty"`
+	ContentType   string            `json:"contentType,omitempty"`
+	Connections   int               `json:"connections"`
+	Segments      []Segment         `json:"segments"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Position      int               `json:"position"`
+	Retries       int               `json:"retries"`
+	CreatedAt     int64             `json:"createdAt"`
+	CompletedAt   int64             `json:"completedAt,omitempty"`
+	ExportPending bool              `json:"exportPending,omitempty"`
 }
 
 // Path returns the final destination path.
@@ -78,64 +76,36 @@ type Batch struct {
 
 // Settings are user preferences that affect the engine.
 type Settings struct {
-	DownloadDir        string `json:"downloadDir"`
-	MaxActive          int    `json:"maxActive"`
-	DefaultConnections int    `json:"defaultConnections"`
-	SpeedLimit         int64  `json:"speedLimit"` // bytes/s, 0 = unlimited
-	MaxRetries         int    `json:"maxRetries"`
-	PerHostLimit       int    `json:"perHostLimit"`
-	UserAgent          string `json:"userAgent"`
-	Theme              string `json:"theme"` // system | dark | light
-	CategorizeByType   bool   `json:"categorizeByType"`
-	ClipboardWatch     bool   `json:"clipboardWatch"`
-	NotifyOnComplete   bool   `json:"notifyOnComplete"`
-
-	// Proxies. DefaultProxy is "" (direct), "system" (environment), or a
-	// profile ID. ProxyBypass lists hosts that always go direct.
-	Proxies       []ProxyProfile `json:"proxies"`
-	Subscriptions []Subscription `json:"subscriptions"`
-	DefaultProxy  string         `json:"defaultProxy"`
-	ProxyBypass   []string       `json:"proxyBypass"`
+	DownloadDir           string `json:"downloadDir"`
+	MaxActive             int    `json:"maxActive"`
+	DefaultConnections    int    `json:"defaultConnections"`
+	SpeedLimit            int64  `json:"speedLimit"` // bytes/s, 0 = unlimited
+	MaxRetries            int    `json:"maxRetries"`
+	PerHostLimit          int    `json:"perHostLimit"`
+	GlobalConnectionLimit int    `json:"globalConnectionLimit"`
+	UserAgent             string `json:"userAgent"`
+	Theme                 string `json:"theme"` // system | dark | light
+	CategorizeByType      bool   `json:"categorizeByType"`
 
 	// MultiLink spreads each download over several network connections
 	// (e.g. Ethernet + a phone hotspot). Links limits it to these link IDs;
 	// empty means every connected link.
-	MultiLink bool     `json:"multiLink"`
-	Links     []string `json:"links"`
-
-	// Desktop integration.
-	Autostart     bool `json:"autostart"`     // start at login (only set with the user's consent)
-	Onboarded     bool `json:"onboarded"`     // the first-run questions were answered
-	NoUpdateCheck bool `json:"noUpdateCheck"` // don't look for new versions automatically
-}
-
-// ProxyProfile is one proxy server. URL is either a proxy URL
-// (http://, https://, socks5://) or a V2Ray/Xray share link
-// (vmess://, vless://, trojan://, ss://).
-type ProxyProfile struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	Type           string `json:"type"` // http | https | socks5 | vmess | vless | trojan | shadowsocks
-	URL            string `json:"url"`
-	Server         string `json:"server,omitempty"` // host:port, for display
-	SubscriptionID string `json:"subscriptionId,omitempty"`
-}
-
-// Subscription is a URL that serves a list of share links.
-type Subscription struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	UpdatedAt int64  `json:"updatedAt"`
+	MultiLink       bool     `json:"multiLink"`
+	Links           []string `json:"links"`
+	CellularConsent bool     `json:"cellularConsent"`
+	AllowVPN        bool     `json:"allowVpn"`
 }
 
 // PathStat is live per-route throughput for one download.
 type PathStat struct {
-	ID    string  `json:"id"`
-	Label string  `json:"label"`
-	Kind  string  `json:"kind"`
-	Speed float64 `json:"speed"`
-	Conns int     `json:"conns"`
+	Workers     int     `json:"workers"`
+	Established int     `json:"established"`
+	ID          string  `json:"id"`
+	Label       string  `json:"label"`
+	Kind        string  `json:"kind"`
+	Speed       float64 `json:"speed"`
+	Conns       int     `json:"conns"`
+	Bytes       int64   `json:"bytes"`
 }
 
 // Progress is the light-weight, high-frequency update sent to the UI.

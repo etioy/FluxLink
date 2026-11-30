@@ -1,6 +1,5 @@
 // Client-side helpers for the batch dialog. The Go side has equivalent
-// implementations (internal/batch); these power the live previews and the
-// browser mock.
+// implementations (internal/batch); these power the live previews.
 
 export const MAX_ITEMS = 10000
 const PATTERN_SRC = String.raw`\[([0-9]+|[a-zA-Z])-([0-9]+|[a-zA-Z])(?::([0-9]+))?\]`

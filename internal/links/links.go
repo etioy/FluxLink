@@ -6,6 +6,7 @@ package links
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"sort"
 	"strings"
@@ -33,25 +34,89 @@ type Link struct {
 	Label string   `json:"label"` // human label, e.g. "Wi-Fi (wlan0)"
 	Kind  Kind     `json:"kind"`
 	Addrs []string `json:"addrs"`
+	// DNSServers are the DNS servers supplied by Android's LinkProperties.
+	// They are used only for lookups made through this link.
+	DNSServers []string `json:"dnsServers,omitempty"`
 	// Handle is Android's network handle (Network.getNetworkHandle()).
-	Handle int64 `json:"handle,omitempty"`
+	Handle     int64  `json:"handle,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
+	State      string `json:"state,omitempty"`
+	Default    bool   `json:"default,omitempty"`
 }
 
-// Provider supplies the current links. Desktop platforms read the OS
+// Provider supplies the current links. Non-Android hosts read the OS
 // interfaces; the Android app pushes its list in with SetProvided.
 var (
-	mu       sync.RWMutex
-	provided []Link
-	usePush  bool
+	mu                  sync.RWMutex
+	provided            []Link
+	cellularObservation string
+	usePush             bool
+	androidLookup       func(int64, int64, string) (string, error)
 )
+
+func SetAndroidLookup(f func(int64, int64, string) (string, error)) {
+	mu.Lock()
+	defer mu.Unlock()
+	androidLookup = f
+}
+
+func AndroidLookup(ctx context.Context, link Link, host string) ([]net.IP, error) {
+	mu.RLock()
+	lookup := androidLookup
+	mu.RUnlock()
+	if lookup == nil {
+		return nil, errors.New("network DNS resolver unavailable")
+	}
+	result := make(chan []net.IP, 1)
+	go func() {
+		var ips []net.IP
+		if raw, err := lookup(link.Handle, link.Generation, host); err == nil {
+			for _, field := range strings.Fields(raw) {
+				if ip := net.ParseIP(field); ip != nil {
+					ips = append(ips, ip)
+				}
+			}
+		}
+		result <- ips
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case ips := <-result:
+		if len(ips) == 0 {
+			log.Printf("DNS lookup failed on network %d generation %d", link.Handle, link.Generation)
+			return nil, errors.New("network-specific DNS lookup failed")
+		}
+		return ips, nil
+	}
+}
+
+// IsProvided reports whether Android has supplied an authoritative snapshot.
+func IsProvided() bool {
+	mu.RLock()
+	defer mu.RUnlock()
+	return usePush
+}
 
 // SetProvided replaces the link list with one supplied by the host app
 // (Android, where Go cannot enumerate networks itself).
 func SetProvided(ls []Link) {
+	SetAndroidSnapshot(ls, "unknown")
+}
+
+// SetAndroidSnapshot publishes passive cellular observations alongside route candidates.
+func SetAndroidSnapshot(ls []Link, cellular string) {
 	mu.Lock()
+	cellularObservation = cellular
 	provided = append([]Link(nil), ls...)
 	usePush = true
 	mu.Unlock()
+}
+
+func CellularObservation() string {
+	mu.RLock()
+	defer mu.RUnlock()
+	return cellularObservation
 }
 
 // List returns the usable links: up, not loopback, with a global unicast
@@ -168,6 +233,9 @@ func Control(l Link) func(network, address string, c syscall.RawConn) error {
 		err := c.Control(func(fd uintptr) { bindErr = bind(fd, network, l) })
 		if err != nil {
 			return err
+		}
+		if bindErr != nil && l.Handle != 0 {
+			log.Printf("Socket binding failed on network %d generation %d", l.Handle, l.Generation)
 		}
 		return bindErr
 	}

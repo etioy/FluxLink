@@ -39,7 +39,7 @@
   aria-valuenow={size > 0 ? Math.round((downloaded / size) * 100) : undefined}
 >
   {#if indeterminate}
-    <div class="indeterminate absolute inset-y-0 w-1/3 rounded-full bg-accent"></div>
+    <div class="absolute inset-y-0 left-0 w-1/5 rounded-full bg-accent/40"></div>
   {:else if segs.length}
     {#each segs as s, i (s.start)}
       {@const left = (s.start / size) * 100}
@@ -59,17 +59,3 @@
     ></div>
   {/if}
 </div>
-
-<style>
-  .indeterminate {
-    animation: slide 1.3s ease-in-out infinite;
-  }
-  @keyframes slide {
-    from {
-      left: -33%;
-    }
-    to {
-      left: 100%;
-    }
-  }
-</style>

@@ -2,9 +2,11 @@ package admmobile
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"io/fs"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/StrStark/advance-download-manager/internal/core"
 )
 
 type recorder struct {
@@ -27,10 +31,12 @@ func (r *recorder) OnProgress(int, int64, int64, int64) {
 	r.progress++
 	r.mu.Unlock()
 }
-func (r *recorder) OnMultiLinkChanged(bool) {}
-func (r *recorder) OnInstallUpdate(string)  {}
+func (r *recorder) OnMultiLinkChanged(bool)                 {}
+func (r *recorder) OnNetworkPolicyChanged(bool, bool, bool) {}
 
-func (r *recorder) OnDownloadComplete(name, path string, inBatch bool) {
+func (r *recorder) OnDeleteExport(string) {}
+
+func (r *recorder) OnDownloadComplete(id, name, path string, inBatch bool) {
 	r.mu.Lock()
 	r.done = append(r.done, path)
 	r.mu.Unlock()
@@ -45,31 +51,31 @@ func TestAndroidEntryPoint(t *testing.T) {
 	defer src.Close()
 
 	data, dl := t.TempDir(), t.TempDir()
-	url, err := Start(data, dl)
+	url, err := Start(data, dl, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer Stop()
-	if again, _ := Start(data, dl); again != url {
+	if again, _ := Start(data, dl, ""); again != url {
 		t.Fatal("Start is not idempotent")
 	}
 	rec := &recorder{}
 	SetListener(rec)
 
-	// The token URL authorizes the WebView (cookie), plain requests are refused.
-	base := url[:strings.Index(url, "/?token=")]
+	// The capability is carried in the fragment and sent as a bearer header.
+	parts := strings.SplitN(url, "/#token=", 2)
+	base, token := parts[0], parts[1]
 	if r, _ := http.Get(base + "/api/ping"); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", r.StatusCode)
 	}
-	jar, _ := cookiejar.New(nil)
-	c := &http.Client{Jar: jar}
-	if r, err := c.Get(url); err != nil || r.StatusCode != http.StatusOK {
-		t.Fatalf("token URL: %v", err)
-	}
+	c := &http.Client{}
 
 	// A share before the UI subscribes is queued for PendingURLs.
 	OpenURLs("check this out " + src.URL + "/file.bin")
-	resp, err := c.Post(base+"/api/call/PendingURLs", "application/json", strings.NewReader("[]"))
+	req, _ := http.NewRequest(http.MethodPost, base+"/api/call/PendingURLs", strings.NewReader("[]"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +87,10 @@ func TestAndroidEntryPoint(t *testing.T) {
 
 	// Add it through the API like the UI would.
 	body := `[{"url":"` + src.URL + `/file.bin","connections":4}]`
-	if r, err := c.Post(base+"/api/call/AddDownload", "application/json", strings.NewReader(body)); err != nil || r.StatusCode != 200 {
+	req, _ = http.NewRequest(http.MethodPost, base+"/api/call/AddDownload", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	if r, err := c.Do(req); err != nil || r.StatusCode != 200 {
 		t.Fatalf("AddDownload: %v", err)
 	}
 
@@ -110,6 +119,151 @@ func TestAndroidEntryPoint(t *testing.T) {
 	}
 	if rec.done[0] != filepath.Join(dl, "file.bin") {
 		t.Fatalf("done path = %s", rec.done[0])
+	}
+}
+
+func TestEmbeddedWebViewBootstrap(t *testing.T) {
+	index, err := dist.ReadFile("dist/index.html")
+	if os.IsNotExist(err) {
+		t.Skip("frontend production bundle has not been copied into mobile/dist")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	page, err := Start(t.TempDir(), t.TempDir(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Stop()
+	base, token, ok := strings.Cut(page, "/#token=")
+	if !ok || token == "" {
+		t.Fatal("startup URL is missing the fragment capability")
+	}
+	check := func(url, bearer string, want []byte) {
+		t.Helper()
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != 200 || !bytes.Equal(body, want) {
+			t.Fatalf("bootstrap response mismatch: status %d, read error %v", res.StatusCode, err)
+		}
+	}
+	check(page, "", index)
+	err = fs.WalkDir(dist, "dist/assets", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		want, err := dist.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		check(base+strings.TrimPrefix(path, "dist"), "", want)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(base+"/api/ping", token, []byte("{\"kind\":\"android\"}\n"))
+}
+
+func TestEncryptedStateKeyInitialization(t *testing.T) {
+	data, dl := t.TempDir(), t.TempDir()
+	raw := bytes.Repeat([]byte{0x42}, 32)
+	key := base64.RawStdEncoding.EncodeToString(raw)
+	if strings.Contains(key, "=") {
+		t.Fatal("raw key unexpectedly contains padding")
+	}
+	if _, err := Start(data, dl, key); err != nil {
+		t.Fatal(err)
+	}
+	Stop()
+	b, err := os.ReadFile(filepath.Join(data, "state.json"))
+	if err != nil || !bytes.HasPrefix(b, []byte("FLUXLINK1:")) {
+		t.Fatalf("encrypted state not initialized: %v", err)
+	}
+	if _, err := Start(data, dl, key); err != nil {
+		t.Fatalf("encrypted state recovery failed: %v", err)
+	}
+	Stop()
+}
+
+func TestStartupExportQueue(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x42}, 32)
+	key := base64.RawStdEncoding.EncodeToString(raw)
+	for _, tc := range []struct {
+		name  string
+		state *core.State
+		want  string
+	}{
+		{"fresh", nil, "[]"},
+		{"legacy empty state", &core.State{}, "[]"},
+		{"legacy completed download", &core.State{Jobs: []core.Job{
+			{ID: "old", Status: core.StatusCompleted},
+		}}, "[]"},
+		{"recover publication", &core.State{Jobs: []core.Job{
+			{ID: "pending", Status: core.StatusCompleted, ExportPending: true},
+			{ID: "paused", Status: core.StatusPaused, ExportPending: true},
+		}}, `["pending"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, downloads := t.TempDir(), t.TempDir()
+			if tc.state != nil {
+				if err := core.NewEncryptedStore(filepath.Join(data, "state.json"), raw).Save(*tc.state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			page, err := Start(data, downloads, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer Stop()
+			if got := CompletedIDs(); got != tc.want {
+				t.Fatalf("export queue = %s, want %s", got, tc.want)
+			}
+			base, token, ok := strings.Cut(page, "/#token=")
+			if !ok {
+				t.Fatal("missing API capability")
+			}
+			request, err := http.NewRequest("POST", base+"/api/call/GetState", strings.NewReader("[]"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Authorization", "Bearer "+token)
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			var body struct{ Result core.State }
+			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != 200 || body.Result.Jobs == nil || body.Result.Batches == nil {
+				t.Fatal("recovered state must contain job and batch arrays")
+			}
+		})
+	}
+}
+
+func TestUnavailableNetworkSnapshot(t *testing.T) {
+	if ls, err := decodeLinksSnapshot("[]"); err != nil || ls == nil || len(ls) != 0 {
+		t.Fatalf("empty network snapshot: %v, %v", ls, err)
+	}
+	for _, bad := range []string{"", "null", "{}", "[null]", `[{"id":"net-1"}]`} {
+		if _, err := decodeLinksSnapshot(bad); err == nil {
+			t.Errorf("accepted malformed network snapshot %q", bad)
+		}
 	}
 }
 

@@ -1,5 +1,4 @@
-# Builds installers for every platform and publishes a GitHub Release when a
-# version tag is pushed:   git tag v1.2.3 && git push origin v1.2.3
+# Builds Android APKs and publishes them when a version tag is pushed.
 name: release
 
 on:
@@ -9,81 +8,7 @@ on:
 permissions:
   contents: write
 
-env:
-  LDFLAGS_VERSION: github.com/StrStark/advance-download-manager/internal/version.Version
-
 jobs:
-  linux:
-    runs-on: ubuntu-22.04 # older glibc = runs on more distributions
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
-      - run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
-      - name: Build
-        run: |
-          V="${GITHUB_REF_NAME#v}"; echo "V=$V" >> "$GITHUB_ENV"
-          jq --arg v "$V" '.info.productVersion = $v' wails.json > w.tmp && mv w.tmp wails.json
-          wails build -tags webkit2_41 -trimpath -ldflags "-X $LDFLAGS_VERSION=$V" -o adm
-          mkdir -p dist
-          cp build/bin/adm "dist/adm_${V}_linux_amd64"
-          VERSION="$V" ARCH=amd64 nfpm package -f build/linux/nfpm.yaml -p deb -t dist/
-          mv dist/adm_*_amd64.deb "dist/adm_${V}_linux_amd64.deb"
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOARCH=$arch go build -tags server -trimpath -ldflags "-s -w -X $LDFLAGS_VERSION=$V" -o "dist/adm-server_${V}_linux_${arch}" .
-          done
-          scripts/package-extension.sh "$V" dist
-      - uses: actions/upload-artifact@v4
-        with: { name: linux, path: dist/* }
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
-      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
-      - name: NSIS
-        shell: bash
-        run: |
-          choco install nsis -y --no-progress
-          echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
-      - name: Build installer
-        shell: bash
-        run: |
-          V="${GITHUB_REF_NAME#v}"
-          jq --arg v "$V" '.info.productVersion = $v' wails.json > w.tmp && mv w.tmp wails.json
-          wails build -platform windows/amd64 -nsis -trimpath -ldflags "-X $LDFLAGS_VERSION=$V"
-          mkdir -p dist
-          mv build/bin/*-installer.exe "dist/adm_${V}_windows_amd64_setup.exe"
-      - uses: actions/upload-artifact@v4
-        with: { name: windows, path: dist/* }
-
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
-      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
-      - name: Build app and disk image
-        run: |
-          V="${GITHUB_REF_NAME#v}"
-          jq --arg v "$V" '.info.productVersion = $v' wails.json > w.tmp && mv w.tmp wails.json
-          wails build -platform darwin/universal -trimpath -ldflags "-X $LDFLAGS_VERSION=$V"
-          scripts/package-macos.sh "$V" dist
-      - uses: actions/upload-artifact@v4
-        with: { name: macos, path: dist/* }
-
   android:
     runs-on: ubuntu-latest
     steps:
@@ -124,7 +49,7 @@ jobs:
         with: { name: android, path: dist/* }
 
   publish:
-    needs: [linux, windows, macos, android]
+    needs: android
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
