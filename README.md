@@ -13,16 +13,16 @@ The Go download engine comes from [Advance Download Manager](https://github.com/
 - Stages unfinished files privately. Completed files are exported to **Downloads / FluxLink** by default or to a folder selected through Android’s document picker.
 - Offers light, dark and system themes. Network changes show **Applying…** followed by **Applied** after the save succeeds.
 
-Current source defaults fresh Android installs to **Both (Wi-Fi + mobile data)** with **Allow mobile data** enabled. Using that mode can consume carrier data. Change the mode or turn off mobile data in **Network**. Existing saved preferences carry over. This default change is newer than build 13.
+Starting with build 14, fresh installs default to **Both (Wi-Fi + mobile data)** with **Allow mobile data** enabled. Using that mode can consume carrier data. Change the mode or turn off mobile data in **Network**. Existing saved preferences carry over.
 
 ## Current Android build
 
-The latest locally built artifact is **FluxLink 1.0.0, build 13**, a debug APK for `arm64-v8a`. Its application ID is `com.fluxlink.downloader` and it requires Android 8.0 (API 26) or higher.
+The latest locally built artifact is **FluxLink 1.0.0, build 15**, a debug APK for `arm64-v8a`. Its application ID is `com.fluxlink.downloader` and it requires Android 8.0 (API 26) or higher. It includes the updated launcher icon and matching light and dark splash screens on Android 12+.
 
 - Local path: `android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`
-- SHA-256: `1FDA3684D43645F34574594D898DAAE1DDE816BE05D486CB6AA309DE045C6FB4`
+- SHA-256: `7628102EE31FEE0B7B923CADCED3FB106512131669768D70602A68D1A2E9F8F1`
 
-The APK passed Android packaging, architecture and signing checks. Frontend checks, browser regression and Go mobile tests passed for this build. The APK is a local build artifact. Physical-device confirmation of the latest notification layout, cellular throughput, background behavior and storage export remains pending. The workspace keeps validation history in [Development progress](local-development/DEVELOPMENT_PROGRESS.md) alongside the phase reports in a Git-ignored folder.
+The APK passed Android packaging, architecture, signing and launcher resource checks. Build 15 reuses the frontend and Go AAR from build 14, which passed frontend checks and the Go core, routing and mobile tests. The APK is a local build artifact. Physical-device confirmation of the latest splash and notification layouts, cellular throughput, background behavior and storage export remains pending. The workspace keeps validation history in [Development progress](local-development/DEVELOPMENT_PROGRESS.md) alongside the phase reports in a Git-ignored folder.
 
 ## How it fits together
 
