@@ -31,8 +31,8 @@ type ProbeResult struct {
 // falls back to a one-byte ranged GET, which also confirms range support.
 func Probe(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (ProbeResult, error) {
 	res := ProbeResult{URL: rawURL, Size: -1}
-	if _, err := url.ParseRequestURI(rawURL); err != nil {
-		return res, fmt.Errorf("invalid URL")
+	if err := validateDownloadURL(rawURL, headers, true); err != nil {
+		return res, err
 	}
 
 	resp, err := doProbe(ctx, client, http.MethodHead, rawURL, headers, false)
@@ -53,14 +53,19 @@ func Probe(ctx context.Context, client *http.Client, rawURL string, headers map[
 		return res, err
 	}
 	defer resp.Body.Close()
-	io.CopyN(io.Discard, resp.Body, 1)
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
+		contentRange := resp.Header.Get("Content-Range")
+		total := parseContentRangeTotal(contentRange)
+		if contentRangeStart(contentRange) != 0 || total <= 0 {
+			return res, fmt.Errorf("server returned an invalid byte range")
+		}
+		if _, err := io.CopyN(io.Discard, resp.Body, 1); err != nil {
+			return res, err
+		}
 		fill(&res, resp)
 		res.Resumable = true
-		if total := parseContentRangeTotal(resp.Header.Get("Content-Range")); total > 0 {
-			res.Size = total
-		}
+		res.Size = total
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		fill(&res, resp)
 		res.Resumable = false
@@ -91,12 +96,16 @@ func applyHeaders(req *http.Request, headers map[string]string) {
 }
 
 func applyHeadersForURL(req *http.Request, headers map[string]string, base string) {
+	baseURL, err := url.Parse(base)
+	same := err == nil && sameOrigin(baseURL, req.URL)
 	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	if baseURL, err := url.Parse(base); err == nil && !sameOrigin(baseURL, req.URL) {
-		for _, name := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
-			req.Header.Del(name)
+		switch http.CanonicalHeaderKey(k) {
+		case "Proxy-Authorization", "Host", "Connection", "Proxy-Connection", "Content-Length", "Transfer-Encoding",
+			"Keep-Alive", "Te", "Trailer", "Upgrade", "Range", "If-Range", "Accept-Encoding":
+			continue
+		}
+		if same && (req.URL.Scheme == "https" || strings.EqualFold(k, "User-Agent")) {
+			req.Header.Set(k, v)
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {

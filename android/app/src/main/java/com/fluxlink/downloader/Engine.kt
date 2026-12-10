@@ -134,25 +134,26 @@ object Engine : Listener {
 
     override fun onActiveChanged(active: Long) {
         main.post {
-            NetworkMonitor.setTransferActive(active > 0)
-            if (active > 0) DownloadService.ensureRunning(app) else DownloadService.instance?.stopWhenIdle()
+            val running = Admmobile.activeCount() > 0
+            NetworkMonitor.setTransferActive(running)
+            if (running) DownloadService.ensureRunning(app) else DownloadService.instance?.stopWhenIdle()
         }
     }
 
-    override fun onProgress(active: Long, bytesPerSec: Long, downloaded: Long, total: Long) {
-        main.post { DownloadService.instance?.showProgress(active, bytesPerSec, downloaded, total) }
+    override fun onProgress(active: Long, bytesPerSec: Long, downloaded: Long, total: Long, elapsedSeconds: Long) {
+        main.post { DownloadService.instance?.showProgress(active, bytesPerSec, downloaded, total, elapsedSeconds) }
     }
 
     override fun onMultiLinkChanged(enabled: Boolean) = Unit
 
-    override fun onNetworkPolicyChanged(enabled: Boolean, cellularConsent: Boolean, vpnAllowed: Boolean) {
-        main.post { NetworkMonitor.setNetworkPolicy(enabled, cellularConsent, vpnAllowed) }
+    override fun onNetworkPolicyChanged(enabled: Boolean, cellularConsent: Boolean) {
+        main.post { NetworkMonitor.setNetworkPolicy(enabled, cellularConsent) }
     }
 
-    override fun onDownloadComplete(id: String, filename: String, path: String, inBatch: Boolean) {
+    override fun onDownloadComplete(id: String, filename: String, path: String, inBatch: Boolean, elapsedSeconds: Long) {
         val file = File(path)
         FileExport.enqueue(app, id, file) { published ->
-            if (!inBatch) Notifications.showComplete(app, filename, file, id, published)
+            if (!inBatch) Notifications.showComplete(app, filename, file, id, published, elapsedSeconds)
         }
     }
 

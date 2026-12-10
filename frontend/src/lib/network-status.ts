@@ -3,6 +3,7 @@ import type { CellularObservation, NetLink } from './types'
 export function observedStatus(link: NetLink): string {
   switch (link.state) {
     case 'connected': return 'Connected'
+    case 'requested': return 'Requested · Android validation pending'
     case 'connecting': return 'Connecting'
     case 'available': return 'Available · validating'
     case 'policy-blocked': return 'Policy blocked'

@@ -63,7 +63,7 @@ func Handler(cfg Config, svc *service.Service, hub *Hub, assets fs.FS) http.Hand
 		http.ServeFileFS(w, r, assets, "index.html")
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		root.ServeHTTP(w, r)
@@ -170,7 +170,8 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 		if method == "Pause" {
 			s.Pause(ids)
 		} else {
-			s.Resume(ids)
+			allowHTTP, _ := arg[bool](a, 1)
+			s.Resume(ids, allowHTTP)
 		}
 		return nil, nil
 	case "Remove":

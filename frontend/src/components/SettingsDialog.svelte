@@ -9,7 +9,7 @@
   let { editing = $bindable(false) }: { editing?: boolean } = $props()
   const performance = [
     { key: 'maxActive', label: 'Downloads at once', min: 1, max: 16 },
-    { key: 'defaultConnections', label: 'Connections per file', min: 1, max: 32 },
+    { key: 'defaultConnections', label: 'Connections per network', min: 1, max: 32 },
     { key: 'globalConnectionLimit', label: 'Total connection limit', min: 1, max: 256 },
     { key: 'perHostLimit', label: 'Connections per host', min: 1, max: 128 },
     { key: 'maxRetries', label: 'Retries', min: 0, max: 20 },
@@ -22,6 +22,11 @@
   let input = $state('')
   let saving = $state(false)
   const selected = $derived(performance.find((item) => item.key === field))
+  const readyFor32 = $derived(
+    store.settings.defaultConnections >= 16 &&
+    store.settings.perHostLimit >= 32 &&
+    store.settings.globalConnectionLimit >= 32,
+  )
   const value = $derived(field === 'speedLimit'
     ? input.trim() ? parseBytes(input) : 0
     : /^\d+$/.test(input.trim()) && selected && Number(input) >= selected.min && Number(input) <= selected.max
@@ -52,6 +57,14 @@
 
   async function save() {
     if (value !== null && await update({ [field]: value })) editing = false
+  }
+
+  function allow32Connections() {
+    return update({
+      defaultConnections: Math.max(16, store.settings.defaultConnections),
+      perHostLimit: Math.max(32, store.settings.perHostLimit),
+      globalConnectionLimit: Math.max(32, store.settings.globalConnectionLimit),
+    })
   }
 </script>
 
@@ -89,6 +102,12 @@
         </span>
       </div>
     {/each}
+    {#if !readyFor32}
+      <button class="settings-row" disabled={saving || !store.loaded} onclick={allow32Connections}>
+        <span>Allow up to 32 connections<small>Sets at least 16 per network and 32 per host and overall. For new downloads.</small></span>
+        <Icon name="chevronRight" size={17} />
+      </button>
+    {/if}
     <button class="settings-row" disabled={!store.loaded} onclick={() => edit('speedLimit')}>
       <span>Global speed limit<small>Cap total download speed</small></span><span class="row-value">{store.settings.speedLimit > 0 ? speed(store.settings.speedLimit) : 'Unlimited'} <Icon name="chevronRight" size={17} /></span>
     </button>

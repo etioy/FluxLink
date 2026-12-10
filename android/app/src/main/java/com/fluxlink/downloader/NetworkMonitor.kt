@@ -34,11 +34,13 @@ object NetworkMonitor {
     private val caps = ConcurrentHashMap<Network, NetworkCapabilities>()
     private val props = ConcurrentHashMap<Network, LinkProperties>()
     private val generations = mutableMapOf<Network, Long>()
+    private val observedNetworks = mutableSetOf<Network>()
     private val blocked = mutableSetOf<Network>()
     private var generation = 0L
     private var lastSnapshot = ""
     private var lastCellularObservation = ""
     private var cellularRequest: ConnectivityManager.NetworkCallback? = null
+    private var requestedNetwork: Network? = null
     private val main = Handler(Looper.getMainLooper())
     private var transferActive = false
     private var cellularAllowed = false
@@ -47,25 +49,27 @@ object NetworkMonitor {
             if (!transferActive) updateCellularRequest(false)
         }
     }
-    @Volatile private var allowVpn = false
     @Volatile
     private var started = false
     private var ready = CountDownLatch(1)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = synchronized(this@NetworkMonitor) {
+            observedNetworks.add(network)
             remember(network)
             Log.d("FluxLink", "Network available: ${network.networkHandle}")
             push()
         }
 
         override fun onCapabilitiesChanged(network: Network, nc: NetworkCapabilities) = synchronized(this@NetworkMonitor) {
+            observedNetworks.add(network)
             remember(network)
             caps[network] = nc
             push()
         }
 
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = synchronized(this@NetworkMonitor) {
+            observedNetworks.add(network)
             remember(network)
             props[network] = lp
             push()
@@ -79,10 +83,8 @@ object NetworkMonitor {
         }
 
         override fun onLost(network: Network) = synchronized(this@NetworkMonitor) {
-            generations.remove(network)
-            caps.remove(network)
-            props.remove(network)
-            blocked.remove(network)
+            observedNetworks.remove(network)
+            forgetIfUnobserved(network)
             Log.d("FluxLink", "Network lost: ${network.networkHandle}")
             push()
         }
@@ -133,6 +135,14 @@ object NetworkMonitor {
         if (!props.containsKey(network)) cm.getLinkProperties(network)?.let { props[network] = it }
     }
 
+    private fun forgetIfUnobserved(network: Network) {
+        if (network in observedNetworks || network == requestedNetwork) return
+        generations.remove(network)
+        caps.remove(network)
+        props.remove(network)
+        blocked.remove(network)
+    }
+
     // Refresh settings changed in the system shade without waking a radio.
     @Synchronized fun refreshObservation() {
         if (started) push()
@@ -142,9 +152,8 @@ object NetworkMonitor {
 
     /** Keep one request across route loss, handovers and nearby downloads. */
     @Synchronized
-    fun setNetworkPolicy(enabled: Boolean, cellularConsent: Boolean, vpnAllowed: Boolean) {
+    fun setNetworkPolicy(enabled: Boolean, cellularConsent: Boolean) {
         if (!started) return
-        allowVpn = vpnAllowed
         cellularAllowed = enabled && cellularConsent
         // Acquire before the first job is scheduled. Waiting for the active
         // callback is too late: Go selects routes while starting the probe.
@@ -168,18 +177,43 @@ object NetworkMonitor {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     synchronized(this@NetworkMonitor) {
+                        if (cellularRequest !== this) return
+                        val previous = requestedNetwork
+                        requestedNetwork = network
+                        if (previous != null) forgetIfUnobserved(previous)
                         remember(network)
                         Log.d("FluxLink", "Cellular route acquired: ${network.networkHandle}")
                         push()
                     }
                 }
+                override fun onCapabilitiesChanged(network: Network, nc: NetworkCapabilities) {
+                    synchronized(this@NetworkMonitor) {
+                        if (cellularRequest !== this || network != requestedNetwork) return
+                        remember(network)
+                        caps[network] = nc
+                        push()
+                    }
+                }
+                override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                    synchronized(this@NetworkMonitor) {
+                        if (cellularRequest !== this || network != requestedNetwork) return
+                        remember(network)
+                        props[network] = lp
+                        push()
+                    }
+                }
+                override fun onBlockedStatusChanged(network: Network, isBlocked: Boolean) {
+                    synchronized(this@NetworkMonitor) {
+                        if (cellularRequest === this && network == requestedNetwork)
+                            callback.onBlockedStatusChanged(network, isBlocked)
+                    }
+                }
                 override fun onLost(network: Network) {
                     synchronized(this@NetworkMonitor) {
+                        if (cellularRequest !== this || network != requestedNetwork) return
+                        requestedNetwork = null
+                        forgetIfUnobserved(network)
                         Log.d("FluxLink", "Cellular route lost: ${network.networkHandle}")
-                        generations.remove(network)
-                        caps.remove(network)
-                        props.remove(network)
-                        blocked.remove(network)
                         push()
                     }
                 }
@@ -201,6 +235,9 @@ object NetworkMonitor {
         } else if (!shouldRequestCellular) {
             cellularRequest?.let { runCatching { cm.unregisterNetworkCallback(it) } }
             cellularRequest = null
+            val previous = requestedNetwork
+            requestedNetwork = null
+            if (previous != null) forgetIfUnobserved(previous)
         }
         push()
     }
@@ -237,9 +274,15 @@ object NetworkMonitor {
             val dns = JSONArray()
             lp?.dnsServers?.forEach { dns.put(it.hostAddress) }
             val state = when {
-                network in blocked || (kind == "vpn" && !allowVpn) -> "policy-blocked"
+                network in blocked || kind == "vpn" -> "policy-blocked"
                 nc == null || lp == null -> "connecting"
                 addrs.length() == 0 || dns.length() == 0 -> "unavailable"
+                nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) -> "unavailable"
+                Build.VERSION.SDK_INT >= 28 && !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) -> "unavailable"
+                !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                    kind == "cellular" && network == requestedNetwork && cellularAllowed && transferActive &&
+                    nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) -> "requested"
                 !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> "available"
                 else -> "connected"
             }

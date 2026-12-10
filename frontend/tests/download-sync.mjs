@@ -30,16 +30,25 @@ async function scenario() {
   const setTimer = window.setTimeout.bind(window)
   // Advance the production inactivity deadline without waiting 15 seconds.
   if (!preview.has('screen')) window.setTimeout = (fn, ms, ...args) => setTimer(fn, ms === 15000 ? 1500 : ms, ...args)
-  window.FluxLinkAndroid = { destination: () => 'Downloads / FluxLink' }
+  const token = 'a'.repeat(64)
+  const bootstrap = setInterval(() => {
+    const channel = new MessageChannel()
+    window.dispatchEvent(new MessageEvent('message', { ports: [channel.port2], data: JSON.stringify({
+      kind: 'fluxlink-native', token, destination: 'Downloads / FluxLink',
+    }) }))
+  }, 25)
   window.fetch = async (url, init) => {
-    if (init?.headers?.Authorization !== 'Bearer fixture') throw Error('Missing bearer')
+    if (init?.headers?.Authorization !== 'Bearer ' + token) throw Error('Missing bearer')
     if (url === 'api/events') return new Response(new ReadableStream({
       start(c) {
         stream = c
         init.signal.addEventListener('abort', () => c.error(init.signal.reason), { once: true })
       },
     }))
-    if (url === 'api/ping') return Response.json({ kind: 'android' })
+    if (url === 'api/ping') {
+      clearInterval(bootstrap)
+      return Response.json({ kind: 'android' })
+    }
     const method = url.split('/').pop()
     if (method === 'Pause' || method === 'Resume') {
       const [ids] = JSON.parse(init.body)
@@ -203,7 +212,7 @@ try {
       ['Batch', 'dark', false, 360], ['Details', 'light', true, 360],
       ]) {
         const name = [screen.toLowerCase(), theme, active ? 'active' : 'idle'].join('-')
-        const url = 'http://127.0.0.1:' + server.address().port + '/?screen=' + screen + '&theme=' + theme + (active ? '&active' : '') + '#token=fixture'
+        const url = 'http://127.0.0.1:' + server.address().port + '/?screen=' + screen + '&theme=' + theme + (active ? '&active' : '')
         await send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: true })
         await send('Page.navigate', { url })
         await waitFor(async () => {
@@ -230,7 +239,7 @@ try {
   }
   const { stdout } = await promisify(execFile)(process.env.CHROME_PATH, ['--headless', '--disable-gpu',
     '--no-first-run', '--user-data-dir=' + profile, '--virtual-time-budget=20000', '--dump-dom',
-    'http://127.0.0.1:' + server.address().port + '/#token=fixture'], { timeout: 45000 })
+    'http://127.0.0.1:' + server.address().port + '/'], { timeout: 45000 })
   assert.match(stdout.match(/<body[^>]*(?:>(?![^<]*"))?/g)?.at(-1) ?? '', /data-test="passed"/)
   console.log('Passed add without SSE, silent-stream recovery, reload and resume from Paused filter')
 } finally {

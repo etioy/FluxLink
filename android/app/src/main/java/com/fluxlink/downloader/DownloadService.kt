@@ -51,6 +51,8 @@ class DownloadService : Service() {
     private var lastUpdate = 0L
     private val stopIfIdle = Runnable {
         if (Admmobile.activeCount() == 0L) {
+            if (instance !== this) return@Runnable
+            instance = null
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -62,7 +64,7 @@ class DownloadService : Service() {
         super.onCreate()
         instance = this
         val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
-        ServiceCompat.startForeground(this, Notifications.ID_PROGRESS, Notifications.progress(this, 0, 0, 0, 0), type)
+        ServiceCompat.startForeground(this, Notifications.ID_PROGRESS, Notifications.progress(this, 0, 0, 0, 0, -1), type)
 
         wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "adm:downloads")
@@ -85,16 +87,18 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
-    fun showProgress(active: Long, bytesPerSec: Long, downloaded: Long, total: Long) {
+    fun showProgress(active: Long, bytesPerSec: Long, downloaded: Long, total: Long, elapsedSeconds: Long) {
+        if (active <= 0 || instance !== this) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastUpdate < 1000) return // Android throttles frequent updates anyway
         lastUpdate = now
-        Notifications.notify(this, Notifications.ID_PROGRESS, Notifications.progress(this, active, bytesPerSec, downloaded, total))
+        Notifications.notify(this, Notifications.ID_PROGRESS, Notifications.progress(this, active, bytesPerSec, downloaded, total, elapsedSeconds))
     }
 
     fun stopWhenIdle() {
         handler.removeCallbacks(stopIfIdle)
-        handler.postDelayed(stopIfIdle, STOP_DELAY_MS)
+        if (Admmobile.hasQueued()) handler.postDelayed(stopIfIdle, STOP_DELAY_MS)
+        else stopIfIdle.run()
     }
 
     fun cancelStop() = handler.removeCallbacks(stopIfIdle)
@@ -111,7 +115,7 @@ class DownloadService : Service() {
         handler.removeCallbacksAndMessages(null)
         wakeLock?.takeIf { it.isHeld }?.release()
         wifiLock?.takeIf { it.isHeld }?.release()
-        instance = null
+        if (instance === this) instance = null
         super.onDestroy()
     }
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/StrStark/advance-download-manager/internal/links"
@@ -52,7 +53,14 @@ func dialContext(link *links.Link, dialer *net.Dialer) func(context.Context, str
 		}
 		var ips []net.IP
 		if link.Handle != 0 {
+			trace := httptrace.ContextClientTrace(ctx)
+			if trace != nil && trace.DNSStart != nil {
+				trace.DNSStart(httptrace.DNSStartInfo{Host: host})
+			}
 			ips, err = links.AndroidLookup(ctx, *link, host)
+			if trace != nil && trace.DNSDone != nil {
+				trace.DNSDone(httptrace.DNSDoneInfo{Err: err})
+			}
 		} else {
 			ips, err = resolver.LookupIP(ctx, "ip", host)
 		}

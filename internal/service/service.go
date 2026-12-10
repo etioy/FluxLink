@@ -68,20 +68,29 @@ func (s *Service) AppInfo() AppInfo {
 // Emit sends an event to the attached UI.
 func (s *Service) Emit(name string, data any) { s.emit(name, data) }
 
-func (s *Service) GetState() core.State { return s.M.Snapshot() }
+func (s *Service) GetState() core.State {
+	state := s.M.Snapshot()
+	for i := range state.Jobs {
+		state.Jobs[i] = state.Jobs[i].PublicView()
+	}
+	return state
+}
 
 // Probe checks a URL using the selected direct network route.
 func (s *Service) Probe(rawURL string, headers map[string]string) core.ProbeResult {
 	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()
 	rawURL = strings.TrimSpace(rawURL)
-	c := s.M.Client()
+	if strings.HasPrefix(strings.ToLower(rawURL), "http://") {
+		return core.ProbeResult{URL: rawURL, Size: -1, Error: "HTTP downloads cannot be previewed before confirmation"}
+	}
+	route := core.Route{Client: s.M.Client()}
 	if rs, err := s.router.Routes(rawURL); err == nil && len(rs) > 0 {
-		c = rs[0].Client
+		route = rs[0]
 	} else if err != nil {
 		return core.ProbeResult{URL: rawURL, Size: -1, Error: err.Error()}
 	}
-	r, err := core.Probe(ctx, c, rawURL, headers)
+	r, err := s.M.ProbeOnRoute(ctx, route, rawURL, headers)
 	if err != nil {
 		r.Error = err.Error()
 	}
@@ -124,12 +133,15 @@ func (s *Service) ParseImport(name, content string) ([]batch.Item, error) {
 
 func (s *Service) DiskFree(dir string) (uint64, error) { return diskspace.Free(dir) }
 
-func (s *Service) AddDownload(req core.AddRequest) (core.Job, error) { return s.M.Add(req) }
+func (s *Service) AddDownload(req core.AddRequest) (core.Job, error) {
+	job, err := s.M.Add(req)
+	return job.PublicView(), err
+}
 
 func (s *Service) CreateBatch(req core.BatchRequest) (core.Batch, error) { return s.M.AddBatch(req) }
 
 func (s *Service) Pause(ids []string)                    { s.M.Pause(ids) }
-func (s *Service) Resume(ids []string)                   { s.M.Resume(ids) }
+func (s *Service) Resume(ids []string, allowHTTP bool)   { s.M.ResumeConfirmed(ids, allowHTTP) }
 func (s *Service) Remove(ids []string, deleteFiles bool) { s.M.Remove(ids, deleteFiles) }
 func (s *Service) RetryFailed(batchID string)            { s.M.RetryFailed(batchID) }
 func (s *Service) SetSpeedLimit(bps int64)               { s.M.SetSpeedLimit(bps) }
@@ -161,7 +173,7 @@ func (s *Service) ListLinks() []LinkInfo {
 	out := make([]LinkInfo, 0)
 	for _, l := range device {
 		blocked := l.State == "policy-blocked" || (vpnDefault && l.Kind != links.VPN) ||
-			(l.Kind == links.Cellular && !st.CellularConsent) || (l.Kind == links.VPN && !st.AllowVPN)
+			(l.Kind == links.Cellular && !st.CellularConsent) || l.Kind == links.VPN
 		out = append(out, LinkInfo{Link: l, Enabled: active[l.ID], PolicyBlocked: blocked})
 	}
 	return out

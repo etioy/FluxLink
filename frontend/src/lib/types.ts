@@ -10,6 +10,8 @@ export interface Segment {
 }
 
 export interface Job {
+  elapsedSeconds?: number
+  allowHttp?: boolean
   id: string
   batchId?: string
   url: string
@@ -29,7 +31,6 @@ export interface Job {
   contentType?: string
   connections: number
   segments: Segment[] | null
-  headers?: Record<string, string>
   position: number
   retries: number
   createdAt: number
@@ -59,7 +60,6 @@ export interface Settings {
   multiLink: boolean
   links: string[] | null
   cellularConsent: boolean
-  allowVpn: boolean
 }
 
 export interface AppInfo {
@@ -80,7 +80,7 @@ export interface NetLink {
   dnsServers?: string[] | null
   enabled: boolean
   policyBlocked: boolean
-  state?: 'connecting' | 'available' | 'connected' | 'unavailable' | 'policy-blocked'
+  state?: 'connecting' | 'available' | 'requested' | 'connected' | 'unavailable' | 'policy-blocked'
 }
 
 export type CellularObservation = 'unknown' | 'standby' | 'connecting' | 'disconnected' | 'policy-blocked'
@@ -90,6 +90,7 @@ export interface NetworkStatus {
 }
 
 export interface PathStat {
+  generation?: number
   workers: number
   established: number
   id: string
@@ -101,6 +102,7 @@ export interface PathStat {
 }
 
 export interface Progress {
+  elapsedSeconds?: number
   id: string
   status: Status
   downloaded: number
@@ -124,6 +126,7 @@ export interface ProbeResult {
 }
 
 export interface AddRequest {
+  allowHttp?: boolean
   url: string
   filename?: string
   dir?: string

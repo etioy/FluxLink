@@ -65,6 +65,13 @@ android {
     }
 }
 
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        // gomobile already strips this library with the Go linker.
+        variant.packaging.jniLibs.keepDebugSymbols.add("**/libgojni.so")
+    }
+}
+
 tasks.configureEach {
     if (name.contains("Release", ignoreCase = true) &&
         (name.startsWith("assemble") || name.startsWith("bundle") || name.startsWith("package")) &&

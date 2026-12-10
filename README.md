@@ -1,53 +1,66 @@
 # FluxLink
 
-FluxLink is an Android-only multi-network download manager developed by @etioy. It has its own launcher icon, branding and redesigned Android interface.
+FluxLink is an Android download manager developed by @etioy. It can use Wi-Fi and mobile data together for eligible downloads. FluxLink runs on Android 8.0 (API 26) and later.
 
-The Go download engine comes from [Advance Download Manager](https://github.com/StrStark/advance-download-manager) and has been extended for FluxLink. The fork also adapts upstream Android and Svelte components, including the add-download and batch workflows. Interface icons use Lucide.
+## Downloads and networks
 
-## What FluxLink does
+- Add individual links, paste a batch of links, or share links from another Android app.
+- Run parallel, segmented downloads with pause, resume, and recovery. FluxLink can hand unfinished work to an eligible network that becomes available again.
+- Choose **Auto**, **Wi-Fi**, **Mobile**, or **Both** in **Network**. The tab shows network availability, measured speed, transferred bytes, and active connections.
+- Follow ongoing downloads from the Android notification shade. The foreground service keeps transfers running when you leave the app, subject to Android's background limits.
+- Find completed files in **Downloads / FluxLink** by default, or choose a destination through Android's folder picker. Incomplete files are staged privately.
+- Use light, dark, or system appearance across Dashboard, Downloads, Network, and Settings.
 
-- Runs segmented and parallel downloads with pause, resume and recovery. Add links individually, in batches or through Android’s share sheet.
-- Supports Wi-Fi only, mobile data only, automatic routing and combined Wi-Fi + mobile data. Eligible routes use Android network-specific DNS and socket binding. The scheduler can give a late or recovered route work within the global and per-host connection limits.
-- Shows measured speed, progress and active connections in Dashboard, Downloads and Network. Advanced diagnostics distinguish allocated workers, established connections and connections recently carrying data.
-- Uses an Android foreground service for background downloads. The notification shade shows speed and progress with **Pause all** and **Open FluxLink** actions. Completion notifications offer **Open file** for supported files.
-- Stages unfinished files privately. Completed files are exported to **Downloads / FluxLink** by default or to a folder selected through Android’s document picker.
-- Offers light, dark and system themes. Network changes show **Applying…** followed by **Applied** after the save succeeds.
+Fresh installs default to **Both** with **Allow mobile data** enabled. Combined downloads can use your carrier plan. Select **Wi-Fi** or turn off **Allow mobile data** in **Network** to avoid that usage. Existing saved preferences carry over.
 
-Starting with build 14, fresh installs default to **Both (Wi-Fi + mobile data)** with **Allow mobile data** enabled. Using that mode can consume carrier data. Change the mode or turn off mobile data in **Network**. Existing saved preferences carry over.
+FluxLink binds DNS lookups and sockets to the selected Android networks. The global and per-host connection limits still apply in **Both** mode. Actual speeds depend on the links and the download server.
 
-## Current Android build
+## Build status
 
-The latest locally built artifact is **FluxLink 1.0.0, build 15**, a debug APK for `arm64-v8a`. Its application ID is `com.fluxlink.downloader` and it requires Android 8.0 (API 26) or higher. It includes the updated launcher icon and matching light and dark splash screens on Android 12+.
+The current source includes the Build 41 fixes and the removal of the in-app diagnostic controls. **FluxLink 1.0.0 (build 41)** is the latest locally packaged debug APK and predates the removal.
 
-- Local path: `android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`
-- SHA-256: `7628102EE31FEE0B7B923CADCED3FB106512131669768D70602A68D1A2E9F8F1`
+| Item | Value |
+| --- | --- |
+| Application ID | `com.fluxlink.downloader` |
+| CPU architectures | `arm64-v8a`, `armeabi-v7a`, `x86_64` |
+| Local universal APK | `local-development/apk-build-41/FluxLink-1.0.0-41-universal-debug.apk` |
+| APK SHA-256 | `8365E75094F9161718EC728A73636A381AB9B52216E1A75729BA214DD6CEFFED` |
 
-The APK passed Android packaging, architecture, signing and launcher resource checks. Build 15 reuses the frontend and Go AAR from build 14, which passed frontend checks and the Go core, routing and mobile tests. The APK is a local build artifact. Physical-device confirmation of the latest splash and notification layouts, cellular throughput, background behavior and storage export remains pending. The workspace keeps validation history in [Development progress](local-development/DEVELOPMENT_PROGRESS.md) alongside the phase reports in a Git-ignored folder.
+Build 41 passed the Go suite, Svelte checks, Android assembly, and signature verification. The diagnostic removal has passed static checks and still needs a packaged build. APKs and development logs are kept locally outside version control.
 
-## How it fits together
+## Project layout
 
 | Path | Responsibility |
 | --- | --- |
-| `android/` | Kotlin Activity, WebView, Android network requests, foreground service, notifications, Keystore and file export |
-| `frontend/` | Svelte app with Dashboard, Downloads, Network and Settings |
-| `mobile/` and `internal/httpapi/` | Gomobile bridge, embedded frontend, and bearer-authenticated RPC and server-sent events on loopback |
-| `internal/core/` and `internal/service/` | Download scheduling, progress, encrypted state and recovery |
-| `internal/links/`, `internal/netpath/`, `internal/nettransport/` | Network selection, bound DNS and sockets, direct HTTP transports |
+| `android/` | Kotlin app, WebView, Android networking, notifications, Keystore, and file export |
+| `frontend/` | Svelte interface |
+| `mobile/` and `internal/httpapi/` | Go mobile bridge, bundled frontend, and authenticated loopback API |
+| `internal/core/` and `internal/service/` | Download scheduling, progress, and recovery |
+| `internal/links/`, `internal/netpath/`, `internal/nettransport/` | Network selection, network-bound DNS and sockets, and direct HTTP transport |
 
-Android wraps the download-state encryption key with Android Keystore. The WebView loads bundled content from the app’s loopback server. API calls and events require bearer authentication, and native access is restricted to the trusted page. Direct downloads retain TLS validation and reject HTTPS downgrades. The desktop app, browser integration, standalone server, proxy/Xray transport, upstream updater and APK installer are excluded from FluxLink.
+FluxLink encrypts download state with a key protected by Android Keystore. The bundled UI uses a bearer-authenticated loopback API, and the native bridge is restricted to the trusted page. Direct downloads validate TLS certificates and reject HTTPS downgrades. The Android app excludes the desktop client, browser integration, standalone server, proxy transport, upstream updater, and APK installer.
 
-## Windows development
+## Build on Windows
 
-Use Windows PowerShell and the pinned tools documented in [the local Windows build plan](local-development/WINDOWS_BUILD_PLAN.md). The reviewed [PowerShell pipeline](scripts/build-android.ps1) checks and builds the frontend, embeds the assets, generates the Go mobile AAR and compiles Android. It intentionally stops before APK packaging.
+Use Windows PowerShell with JDK 17, Node.js 24.14.0, Go 1.27.4, Gomobile, Android SDK Platform 35, and NDK 27.2.12479018. Use a clean checkout with the tools already provisioned. The script audits and installs the locked frontend dependencies, checks and embeds the frontend, builds the Go mobile AAR, and compiles Android. [PowerShell build script](scripts/build-android.ps1)
 
-After preparing the current frontend and AAR, package an ARM64 debug APK from `android/` when an APK build is requested:
+~~~powershell
+.\scripts\build-android.ps1
+~~~
 
-```powershell
-.\gradlew.bat --offline --dependency-verification=strict -PfluxlinkArm64Only=true :app:assembleDebug
-```
+To package a universal debug APK after that, run the following from the same PowerShell session. Replace the example version code with one higher than the installed APK for an in-place update.
 
-The offline command uses the provisioned Gradle cache and Android SDK. Without the ARM64-only flag, the Gradle configuration supports ARM64, ARMv7, x86_64 and a universal debug APK. Production signing requires a configured release key.
+~~~powershell
+Set-Location android
+.\gradlew.bat --offline --dependency-verification=strict -PfluxlinkVersionCode=42 :app:assembleDebug
+~~~
+
+The universal APK is written to `android/app/build/outputs/apk/debug/app-universal-debug.apk` relative to the repository root. Add `-PfluxlinkArm64Only=true` for an ARM64-only build. An in-place update also requires the same signing identity. Release packaging requires a configured release key.
 
 ## License and attribution
 
-[MIT](LICENSE) © 2026 Mohamadreza ([@StrStark](https://github.com/StrStark)). Icons by [Lucide](https://lucide.dev).
+FluxLink extends the upstream Go download engine and adapts its Android and Svelte components. [Advance Download Manager](https://github.com/StrStark/advance-download-manager)
+
+Licensed under MIT, © 2026 Mohamadreza (@StrStark). [MIT License](LICENSE)
+
+Interface icons by Lucide. [Lucide](https://lucide.dev)

@@ -57,6 +57,7 @@ func (r *Router) Routes(_ string) ([]core.Route, error) {
 		rt := core.Route{ID: "default", Client: c, Close: c.CloseIdleConnections}
 		if l != nil {
 			rt.ID, rt.Label, rt.Kind = l.ID, l.Label, string(l.Kind)
+			rt.Generation = l.Generation
 		}
 		out = append(out, rt)
 	}
@@ -100,7 +101,7 @@ func transportKey(l *links.Link) string {
 func (r *Router) invalidateStale(available []links.Link) {
 	keys := map[string]bool{"direct": true}
 	for _, l := range available {
-		if l.State == "" || l.State == "connected" {
+		if routable(l) {
 			keys[transportKey(&l)] = true
 		}
 	}
@@ -127,14 +128,14 @@ func activeLinks(s core.Settings, available []links.Link) []links.Link {
 		return nil
 	}
 	var out []links.Link
-	vpnDefault := false
 	for _, l := range available {
 		if l.Default && l.Kind == links.VPN {
-			vpnDefault = true
+			// Android selected a VPN. Do not bind to its underlying networks.
+			return nil
 		}
 	}
 	for _, l := range available {
-		if (!vpnDefault || l.Kind == links.VPN) && Enabled(s, l) {
+		if Enabled(s, l) {
 			out = append(out, l)
 			if !s.MultiLink && len(s.Links) > 0 {
 				break
@@ -144,25 +145,27 @@ func activeLinks(s core.Settings, available []links.Link) []links.Link {
 	return out
 }
 
+func routable(l links.Link) bool {
+	return l.State == "" || l.State == "connected" ||
+		(l.State == "requested" && l.Kind == links.Cellular && l.Handle != 0)
+}
+
 // Enabled reports whether l takes part in multi-link downloads.
 func Enabled(s core.Settings, l links.Link) bool {
-	if l.State != "" && l.State != "connected" {
+	if !routable(l) {
 		return false
 	}
 	if l.Handle != 0 && l.Kind == links.Cellular && !s.CellularConsent {
 		return false
 	}
-	if l.Kind == links.VPN && !s.AllowVPN {
+	if l.Kind == links.VPN {
 		return false
 	}
 	if len(s.Links) == 0 {
 		if links.IsProvided() && !s.MultiLink {
 			return l.Default
 		}
-		return l.Kind != links.VPN || s.AllowVPN
-	}
-	if l.Kind == links.VPN && !s.AllowVPN {
-		return false
+		return true
 	}
 	for _, id := range s.Links {
 		if id == l.ID || id == "kind:"+string(l.Kind) {

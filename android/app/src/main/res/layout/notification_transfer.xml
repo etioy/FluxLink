@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="vertical" android:paddingTop="4dp" android:paddingBottom="4dp">
+    <TextView android:id="@+id/transfer_count"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textAppearance="@android:style/TextAppearance.Material.Notification.Line2" />
+    <TextView android:id="@+id/transfer_rate"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"
+        android:fontFamily="sans-serif-medium" android:textSize="24sp" />
+    <ProgressBar android:id="@+id/transfer_bar"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="8dp"
+        android:layout_marginTop="6dp" android:layout_marginBottom="5dp"
+        android:progressTint="@color/notification_accent" />
+    <TextView android:id="@+id/transfer_detail"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textAppearance="@android:style/TextAppearance.Material.Notification.Line2" />
+</LinearLayout>

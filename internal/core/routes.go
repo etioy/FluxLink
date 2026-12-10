@@ -13,10 +13,11 @@ import (
 // Route is one network link for a download. Several routes let a download
 // spread its connections across available links.
 type Route struct {
-	ID     string // stable key (the link ID, or "default")
-	Label  string // e.g. "Wi-Fi (wlan0)"
-	Kind   string // link kind, for icons: ethernet | wifi | cellular | usb | vpn | other
-	Client *http.Client
+	ID         string // stable key (the link ID, or "default")
+	Generation int64
+	Label      string // e.g. "Wi-Fi (wlan0)"
+	Kind       string // link kind, for icons: ethernet | wifi | cellular | usb | vpn | other
+	Client     *http.Client
 	// Close invalidates idle connections when the underlying network disappears.
 	Close func()
 }
@@ -56,16 +57,20 @@ func (m *Manager) routesFor(job *Job) ([]Route, error) {
 // routeState tracks one route while a download runs.
 type routeState struct {
 	Route
-	bytes      atomic.Int64
-	conns      atomic.Int32
-	dead       atomic.Bool
-	yield      atomic.Bool
-	retryAt    time.Time
-	recoveries int
-	requestMu  sync.Mutex
-	requests   map[*atomic.Int64]bool
-	ctx        context.Context
-	cancel     context.CancelFunc
+	rangeURL      atomic.Pointer[string]
+	bytes         atomic.Int64
+	conns         atomic.Int32
+	dead          atomic.Bool
+	yield         atomic.Bool
+	retryAt       time.Time
+	recoveries    int
+	rangeRejected bool
+	requestMu     sync.Mutex
+	requests      map[*requestProgress]struct{}
+	timeStats     routeTiming
+	lastResponse  atomic.Pointer[ResponsePeer]
+	ctx           context.Context
+	cancel        context.CancelFunc
 
 	// speed sampling (guarded by routeSet.mu)
 	sample speedState
@@ -108,8 +113,12 @@ func (s *routeSet) alive() []*routeState {
 	return out
 }
 
-// pick returns the next live route, round-robin.
+// pick assigns new work to live routes using their measured rates.
 func (s *routeSet) pick(limit int) *routeState {
+	return s.pickExcluding(limit, "")
+}
+
+func (s *routeSet) pickExcluding(limit int, excludedKind string) *routeState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var best *routeState
@@ -120,7 +129,7 @@ func (s *routeSet) pick(limit int) *routeState {
 	minimum := min(2, max(1, limit))
 	var least *routeState
 	for _, r := range s.list {
-		if r.dead.Load() || r.conns.Load() >= int32(limit) {
+		if r.dead.Load() || r.conns.Load() >= int32(limit) || (excludedKind != "" && r.Kind == excludedKind) {
 			continue
 		}
 		conns := float64(r.conns.Load())
@@ -147,21 +156,20 @@ func (s *routeSet) pick(limit int) *routeState {
 	return nil
 }
 
-// Yield after a committed write. Never withdraw the donor's only worker.
-func (s *routeSet) offerSlot(target *routeState) {
+// Allow a newly eligible route to join a saturated download promptly.
+func (s *routeSet) offerSlot(target *routeState, limit int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := target.conns.Load()
+	workers := target.conns.Load()
+	if target.dead.Load() || workers >= int32(min(2, limit)) {
+		return false
+	}
 	for _, donor := range s.list {
-		d := donor.conns.Load()
-		if donor == target || donor.dead.Load() || d < 2 {
-			continue
-		}
-		if n == 0 || (d > 2 && (n < 2 || target.sample.speed/float64(n+1) > 1.3*donor.sample.speed/float64(d))) {
-			donor.yield.Store(true)
-			return
+		if donor != target && !donor.dead.Load() && donor.conns.Load() >= workers+2 {
+			return donor.yield.CompareAndSwap(false, true)
 		}
 	}
+	return false
 }
 
 func (s *routeSet) reconcile(rs []Route) {
@@ -174,7 +182,7 @@ func (s *routeSet) reconcile(rs []Route) {
 		for _, existing := range previous {
 			if existing.ID == r.ID && existing.Client == r.Client {
 				match = existing
-				if existing.dead.Load() && existing.recoveries < 4 && s.ctx.Err() == nil && !time.Now().Before(existing.retryAt) && existing.conns.Load() == 0 {
+				if existing.dead.Load() && !existing.rangeRejected && existing.recoveries < 4 && s.ctx.Err() == nil && !time.Now().Before(existing.retryAt) && existing.conns.Load() == 0 {
 					match = s.newRoute(r)
 					match.recoveries = existing.recoveries + 1
 					match.bytes.Store(existing.bytes.Load())
@@ -212,16 +220,20 @@ func (s *routeSet) reconcile(rs []Route) {
 // still alive. It returns false when rt is the last one (the caller then
 // fails the download with the error, as before).
 func (s *routeSet) drop(rt *routeState) bool {
+	return s.dropRoute(rt, false)
+}
+
+func (s *routeSet) dropRoute(rt *routeState, rejectRanges bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if rt.dead.Load() {
-		return true
-	}
-	rt.dead.Store(true)
-	rt.retryAt = time.Now().Add(time.Second << min(rt.recoveries, 3))
-	rt.cancel()
-	if rt.Close != nil {
-		rt.Close()
+	rt.rangeRejected = rt.rangeRejected || rejectRanges
+	if !rt.dead.Load() {
+		rt.dead.Store(true)
+		rt.retryAt = time.Now().Add(time.Second << min(rt.recoveries, 3))
+		rt.cancel()
+		if rt.Close != nil {
+			rt.Close()
+		}
 	}
 	for _, r := range s.list {
 		if r != rt && !r.dead.Load() {
@@ -229,6 +241,24 @@ func (s *routeSet) drop(rt *routeState) bool {
 		}
 	}
 	return false
+}
+
+// tailShare estimates the fraction an idle worker can finish alongside the
+// existing owner. Use an equal split until both routes have measurements.
+func (s *routeSet) tailShare(owner string, target *routeState) float64 {
+	if target == nil || owner == "" || owner == target.ID {
+		return 0.5
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, donor := range s.list {
+		if donor.ID == owner && donor.sample.speed > 0 && target.sample.speed > 0 {
+			a := donor.sample.speed / float64(max(1, donor.conns.Load()))
+			b := target.sample.speed / float64(max(1, target.conns.Load()))
+			return b / (a + b)
+		}
+	}
+	return 0.5
 }
 
 func (s *routeSet) multi() bool {
@@ -246,16 +276,22 @@ func (s *routeSet) stats(now time.Time, active bool) []PathStat {
 		sp := r.sample.update(now, r.bytes.Load(), active && !r.dead.Load() && r.conns.Load() > 0)
 		r.requestMu.Lock()
 		established, active := 0, 0
-		for last, connected := range r.requests {
-			if connected {
-				established++
-				if stamp := last.Load(); stamp > 0 && now.UnixMilli()-stamp < 1000 {
-					active++
-				}
+		var streams []StreamSample
+		for request := range r.requests {
+			established++
+			if stamp := request.Load(); stamp > 0 && now.UnixMilli()-stamp < 1000 {
+				active++
+			}
+			if request.id != 0 {
+				streams = append(streams, StreamSample{
+					ID: request.id, Received: request.received.Load(), Written: request.written.Load(),
+					ReadCalls: request.reads.Load(), ReadMS: float64(request.readTime.Load()) / float64(time.Millisecond),
+					RangeBytes: request.rangeBytes.Load(), Response: request.peer.Load(), TCP: request.socket.Load(),
+				})
 			}
 		}
 		r.requestMu.Unlock()
-		out = append(out, PathStat{ID: r.ID, Label: r.Label, Kind: r.Kind, Speed: sp, Conns: active, Workers: int(r.conns.Load()), Established: established, Bytes: r.bytes.Load()})
+		out = append(out, PathStat{ID: r.ID, Generation: r.Generation, Label: r.Label, Kind: r.Kind, Speed: sp, Conns: active, Workers: int(r.conns.Load()), Established: established, Bytes: r.bytes.Load(), Timing: r.timeStats.snapshot(), LastResponse: r.lastResponse.Load(), Streams: streams})
 	}
 	return out
 }
@@ -266,13 +302,12 @@ func (s *routeSet) resetSample(r *routeState) {
 	r.sample = speedState{last: r.bytes.Load(), at: time.Now()}
 }
 
-// probeAny probes through every route at once and returns the first success,
-// so a dead link (e.g. one that can't reach this server) doesn't delay the
-// start. Routes whose probe fails are dropped for this download.
-func (r *runner) probeAny(job *Job) (ProbeResult, error) {
+// probeAny prefers a confirmed ranged route, allowing a short grace period
+// when a different network returns a streaming-only result first.
+func (r *runner) probeAny(job *Job) (ProbeResult, *routeState, error) {
 	all := r.routes.alive()
 	if len(all) == 0 {
-		return ProbeResult{}, ErrNoRoute
+		return ProbeResult{}, nil, ErrNoRoute
 	}
 	type result struct {
 		rt  *routeState
@@ -280,34 +315,57 @@ func (r *runner) probeAny(job *Job) (ProbeResult, error) {
 		err error
 	}
 	ch := make(chan result, len(all))
+	probes, stopProbes := context.WithCancel(r.ctx)
+	defer stopProbes()
 	for _, rt := range all {
 		go func() {
+			ctx, cancel := context.WithCancel(rt.ctx)
+			defer cancel()
+			stop := context.AfterFunc(probes, cancel)
+			defer stop()
 			host := jobHost(job.URL)
-			if !r.m.acquireConnection(rt.ctx, host) {
-				ch <- result{rt: rt, err: rt.ctx.Err()}
+			if !r.m.acquireConnection(ctx, host, rt.Kind) {
+				ch <- result{rt: rt, err: ctx.Err()}
 				return
 			}
-			pr, err := Probe(rt.ctx, rt.Client, job.URL, job.Headers)
-			r.m.releaseConnection(host)
+			deadline, stopDeadline := context.WithTimeout(ctx, 20*time.Second)
+			pr, err := Probe(deadline, rt.Client, job.URL, job.Headers)
+			stopDeadline()
+			r.m.releaseConnection(host, rt.Kind)
 			ch <- result{rt, pr, err}
 		}()
 	}
 	var firstErr error
-	for pending := len(all); pending > 0; pending-- {
-		x := <-ch
-		if x.err == nil {
-			// The rest finish in the background; drop the ones that fail.
-			go func(n int) {
-				for ; n > 0; n-- {
-					if y := <-ch; y.err != nil && y.rt.ctx.Err() == nil {
-						r.routes.drop(y.rt)
-					}
-				}
-			}(pending - 1)
-			return x.pr, nil
+	var streaming *result
+	var timer *time.Timer
+	var grace <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		if r.ctx.Err() != nil {
-			return ProbeResult{}, r.ctx.Err()
+	}()
+	for pending := len(all); pending > 0; {
+		var x result
+		select {
+		case x = <-ch:
+			pending--
+		case <-grace:
+			return streaming.pr, streaming.rt, nil
+		case <-r.ctx.Done():
+			return ProbeResult{}, nil, r.ctx.Err()
+		}
+		if x.err == nil {
+			if x.pr.Resumable && x.pr.Size > 0 {
+				return x.pr, x.rt, nil
+			}
+			if streaming == nil {
+				streaming = &x
+				if pending > 0 {
+					timer = time.NewTimer(750 * time.Millisecond)
+					grace = timer.C
+				}
+			}
+			continue
 		}
 		if firstErr == nil {
 			firstErr = x.err
@@ -316,5 +374,8 @@ func (r *runner) probeAny(job *Job) (ProbeResult, error) {
 			r.routes.drop(x.rt)
 		}
 	}
-	return ProbeResult{}, firstErr
+	if streaming != nil {
+		return streaming.pr, streaming.rt, nil
+	}
+	return ProbeResult{}, nil, firstErr
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +88,17 @@ func (e *recEmitter) Emit(ev string, data any) {
 	}
 }
 
+func (e *recEmitter) finished(id string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, j := range e.done {
+		if j.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func randomData(n int) []byte {
 	b := make([]byte, n)
 	r := rand.New(rand.NewPCG(1, 2))
@@ -116,6 +129,11 @@ func waitStatus(t *testing.T, m *Manager, id string, want Status, timeout time.D
 	for time.Now().Before(deadline) {
 		for _, j := range m.Snapshot().Jobs {
 			if j.ID == id && j.Status == want {
+				// The completion event follows the last state write. Wait for
+				// it before assertions can trigger Windows temp-dir cleanup.
+				if events, ok := m.emit.(*recEmitter); want == StatusCompleted && ok && !events.finished(id) {
+					continue
+				}
 				return j
 			}
 			if j.ID == id && want != StatusFailed && j.Status == StatusFailed {
@@ -151,6 +169,7 @@ func TestSegmentedDownload(t *testing.T) {
 	defer srv.Close()
 	m, dir, cancel := newTestManager(t)
 	defer cancel()
+	m.SetRouter(fakeRouter{routes: []Route{{ID: "wifi", Label: "Wi-Fi", Kind: "wifi", Client: srv.Client()}}})
 
 	j, err := m.Add(AddRequest{URL: srv.URL + "/files/big.bin", Connections: 6})
 	if err != nil {
@@ -163,6 +182,140 @@ func TestSegmentedDownload(t *testing.T) {
 	checkFile(t, filepath.Join(dir, "big.bin"), data)
 	if _, err := os.Stat(filepath.Join(dir, "big.bin.part")); !os.IsNotExist(err) {
 		t.Fatal(".part file left behind")
+	}
+}
+
+type blockedWrite struct {
+	started chan int64
+	release chan struct{}
+}
+
+func (w blockedWrite) WriteAt(p []byte, offset int64) (int, error) {
+	w.started <- offset
+	<-w.release
+	return len(p), nil
+}
+
+func TestParallelSegmentWrites(t *testing.T) {
+	r := newRunner(NewManager(nil, nil), &Job{ID: "parallel-writes"})
+	defer r.cancel()
+	r.routes = newRouteSet(r.ctx, []Route{{ID: "wifi", Kind: "wifi", Label: "Wi-Fi"}})
+	rt := r.routes.list[0]
+	head := &Segment{Start: 0, End: 4*minRouteTail - 1}
+	r.segs = []*Segment{head}
+	r.owned[head] = true
+	writer := blockedWrite{started: make(chan int64, 2), release: make(chan struct{})}
+	var released sync.Once
+	release := func() { released.Do(func() { close(writer.release) }) }
+	defer release()
+	results := make(chan error, 2)
+	copyChunk := func(seg *Segment) {
+		results <- r.copyInto(writer, bytes.NewReader(make([]byte, chunkSize)), seg, rt, &requestProgress{}, true)
+	}
+	started := func() int64 {
+		t.Helper()
+		select {
+		case offset := <-writer.started:
+			return offset
+		case <-time.After(2 * time.Second):
+			t.Fatal("a blocked disk write prevented another worker from writing")
+			return -1
+		}
+	}
+	go copyChunk(head)
+	if offset := started(); offset != 0 {
+		t.Fatalf("unexpected first write offset: %d", offset)
+	}
+	tailCh := make(chan *Segment, 1)
+	go func() { tailCh <- r.take(rt) }()
+	var tail *Segment
+	select {
+	case tail = <-tailCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a blocked disk write prevented segment allocation")
+	}
+	if tail == nil || tail.Start < chunkSize {
+		t.Fatalf("work stealing overlapped an in-flight write: %+v", tail)
+	}
+	go copyChunk(tail)
+	if offset := started(); offset != tail.Start {
+		t.Fatalf("unexpected second write offset: %d", offset)
+	}
+	release()
+	// Each reader ends before its full segment. Both committed chunks should
+	// still be counted, and the remaining ranges should be available to retry.
+	for range 2 {
+		select {
+		case err := <-results:
+			if err != io.ErrUnexpectedEOF {
+				t.Fatalf("unexpected partial copy result: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker failed to exit")
+		}
+	}
+	if got := r.downloaded.Load(); got != 2*chunkSize {
+		t.Fatalf("committed bytes = %d, want %d", got, 2*chunkSize)
+	}
+}
+
+func TestIdleReadCancelsStalledHTTPRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-req.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := &idleReader{body: resp.Body, timeout: 50 * time.Millisecond, cancel: cancel}
+	if n, err := reader.Read(make([]byte, 1)); n != 0 || err == nil || !strings.Contains(err.Error(), "read idle timeout") {
+		t.Fatalf("expected idle timeout, got n=%d err=%v", n, err)
+	}
+}
+
+func TestStreamRejectsUnexpectedRepresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		size   int64
+	}{
+		{"unsolicited partial response", http.StatusPartialContent, -1},
+		{"changed length", http.StatusOK, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "3")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "bad")
+			}))
+			defer srv.Close()
+			path := filepath.Join(t.TempDir(), "test.part")
+			file, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			job := &Job{ID: "stream", URL: srv.URL, Size: tc.size}
+			r := newRunner(NewManager(nil, nil), job)
+			defer r.cancel()
+			r.routes = newRouteSet(r.ctx, []Route{{ID: "wifi", Client: srv.Client()}})
+			if err := r.streamOnce(file, job, r.routes.list[0]); !errors.Is(err, errUnexpectedStream) {
+				t.Fatalf("expected response rejection, got %v", err)
+			}
+			if r.downloaded.Load() != 0 {
+				t.Fatal("unexpected response counted as a successful transfer")
+			}
+		})
 	}
 }
 
@@ -190,6 +343,48 @@ func TestWorkStealingSplitsLargestSegment(t *testing.T) {
 	small.Done = small.End - small.Start
 	if s := r.take(nil); s != nil {
 		t.Fatalf("unexpected split %+v", *s)
+	}
+}
+
+func TestRecoveredNetworkCanClaimSmallTails(t *testing.T) {
+	for _, recovered := range []string{"wifi", "cellular"} {
+		t.Run(recovered, func(t *testing.T) {
+			r := newRunner(nil, &Job{ID: "rejoin"})
+			defer r.cancel()
+			r.routes = newRouteSet(r.ctx, []Route{
+				{ID: "wifi", Kind: "wifi", Label: "Wi-Fi"},
+				{ID: "cellular", Kind: "cellular", Label: "Cellular"},
+			})
+			donor, target := r.routes.list[0], r.routes.list[1]
+			if recovered == "wifi" {
+				donor, target = target, donor
+			}
+			donor.conns.Store(32)
+			donor.sample.speed, target.sample.speed = 8<<20, 256<<10
+			// The active route claimed all remaining ranges while the other
+			// network was down. A first slow sample must not strand its slots.
+			for i := int64(0); i < 32; i++ {
+				s := &Segment{Start: i << 20, End: (i+1)<<20 - 1, Done: 64 << 10, Path: donor.ID}
+				r.segs = append(r.segs, s)
+				r.owned[s] = true
+			}
+			target.conns.Store(4)
+			for i := int32(4); i < 32; i++ {
+				tail := r.take(target)
+				if tail == nil || tail.Remaining() < minRouteTail || tail.Path != target.ID {
+					t.Fatalf("worker %d could not claim a useful unfinished range: %+v", i+1, tail)
+				}
+				target.conns.Add(1)
+			}
+			for _, s := range r.segs[:32] {
+				if s.Done != 64<<10 || s.Remaining() < minRouteTail {
+					t.Fatalf("reallocation disturbed the original cursor: %+v", s)
+				}
+			}
+			if donor.yield.Load() {
+				t.Fatal("reallocation requested retirement of a productive worker")
+			}
+		})
 	}
 }
 
@@ -238,6 +433,23 @@ func TestPauseResume(t *testing.T) {
 	m.Resume([]string{j.ID})
 	waitStatus(t, m, j.ID, StatusCompleted, 30*time.Second)
 	checkFile(t, filepath.Join(dir, "p.bin"), data)
+}
+
+func TestNotificationCountDuringDeletedRunnerCleanup(t *testing.T) {
+	m := NewManager(nil, nil)
+	m.runners["deleted"] = &runner{}
+	if m.ActiveCount() != 0 || m.HasQueued() {
+		t.Fatal("deleted runner kept notification active")
+	}
+	m.jobs["next"] = &Job{Status: StatusQueued}
+	if !m.HasQueued() {
+		t.Fatal("queued handoff was missed")
+	}
+	m.jobs["next"].Status = StatusDownloading
+	m.runners["next"] = &runner{}
+	if m.ActiveCount() != 1 || m.HasQueued() {
+		t.Fatal("notification must count only the surviving download")
+	}
 }
 
 func TestStalledResponseCanBeDeletedWithoutBlocking(t *testing.T) {
@@ -302,6 +514,38 @@ func TestNoRangeServerStreams(t *testing.T) {
 		t.Fatal("expected non-resumable")
 	}
 	checkFile(t, filepath.Join(dir, "n.bin"), data)
+}
+
+func TestWholeFileRangeCanUseOKResponse(t *testing.T) {
+	data := randomData(2 << 20)
+	payload := &testServer{data: data, noRanges: true}
+	var fullRange, ordinary atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if req.Method == http.MethodGet {
+			switch req.Header.Get("Range") {
+			case fmt.Sprintf("bytes=0-%d", len(data)-1):
+				fullRange.Add(1)
+			case "":
+				ordinary.Add(1)
+			default:
+				t.Errorf("unexpected Range: %s", req.Header.Get("Range"))
+			}
+		}
+		payload.ServeHTTP(w, req)
+	}))
+	defer srv.Close()
+	m, dir, cancel := newTestManager(t)
+	defer cancel()
+	job, err := m.Add(AddRequest{URL: srv.URL + "/whole.bin", Connections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitStatus(t, m, job.ID, StatusCompleted, 15*time.Second)
+	if !done.Resumable || done.SingleConn || fullRange.Load() != 1 || ordinary.Load() != 0 {
+		t.Fatal("valid whole-file response triggered a redundant restart")
+	}
+	checkFile(t, filepath.Join(dir, "whole.bin"), data)
 }
 
 // A server that advertises ranges but ignores them: the job must restart on a
@@ -419,7 +663,7 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 	m1.Shutdown()
 	cancel1()
 
-	m2 := NewManager(store, nil)
+	m2 := NewManager(store, &recEmitter{})
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	m2.Start(ctx2)

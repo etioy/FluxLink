@@ -1,10 +1,13 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
   import { store } from '../lib/store.svelte'
 
   let { ids, label }: { ids: string[]; label: string } = $props()
   let deleteFiles = $state(false)
+  let cancelButton: HTMLButtonElement
   const done = $derived(ids.filter((i) => store.jobs[i]?.status === 'completed').length)
+  onMount(() => cancelButton.focus())
 </script>
 
 <Modal title="Remove {label}?" onclose={() => (store.confirmRemove = null)} width="max-w-md">
@@ -18,8 +21,8 @@
     </label>
   {/if}
   {#snippet footer()}
-    <button class="btn btn-ghost" onclick={() => (store.confirmRemove = null)}>Cancel</button>
-    <button class="btn btn-danger min-w-[100px]" onclick={() => store.remove(ids, deleteFiles)} autofocus>
+    <button class="btn btn-ghost" bind:this={cancelButton} onclick={() => (store.confirmRemove = null)}>Cancel</button>
+    <button class="btn btn-danger min-w-[100px]" onclick={() => store.remove(ids, deleteFiles)}>
       {deleteFiles ? 'Remove & delete' : 'Remove'}
     </button>
   {/snippet}

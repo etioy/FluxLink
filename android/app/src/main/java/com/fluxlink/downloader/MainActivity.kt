@@ -5,6 +5,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -13,10 +14,11 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
-import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebMessage
+import android.webkit.WebMessagePort
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -31,6 +33,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
+import org.json.JSONException
+import org.json.JSONObject
 
 /**
  * A full-screen WebView hosting the Svelte interface from the embedded Go
@@ -44,7 +48,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var web: WebView
     private lateinit var apiOrigin: String
-    @Volatile private var trustedDocument = false
+    private var nativePort: WebMessagePort? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val pickFile = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -60,7 +64,7 @@ class MainActivity : ComponentActivity() {
         try {
             FileExport.select(this, uri)
             Engine.retryExports()
-            if (::web.isInitialized) web.evaluateJavascript("window.dispatchEvent(new Event('destinationchange'))", null)
+            nativePort?.postMessage(WebMessage(JSONObject().put("destination", FileExport.destination(this)).toString()))
         } catch (_: Exception) {
             Toast.makeText(this, R.string.export_failed, Toast.LENGTH_SHORT).show()
         }
@@ -78,11 +82,18 @@ class MainActivity : ComponentActivity() {
         }
         val parsed = Uri.parse(url)
         apiOrigin = "${parsed.scheme}://${parsed.host}:${parsed.port}"
+        val token = parsed.fragment?.removePrefix("token=")
+        if (parsed.scheme != "http" || parsed.host != "127.0.0.1" || parsed.port !in 1..65535 ||
+            token == null || !token.matches(Regex("[0-9a-f]{64}"))
+        ) {
+            showFatal(IllegalStateException("Invalid local engine address or capability"))
+            return
+        }
 
         web = WebView(this)
         val root = FrameLayout(this).apply { addView(web, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
         setContentView(root)
-        configureWebView()
+        configureWebView(token)
 
         // Keep the whole viewport inside the safe area, including the first paint.
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
@@ -103,7 +114,7 @@ class MainActivity : ComponentActivity() {
         })
 
         requestRuntimePermissions()
-        web.loadUrl(url)
+        web.loadUrl("$apiOrigin/")
         handleShare(intent)
     }
 
@@ -113,13 +124,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        trustedDocument = false
+        closeNativePort()
         if (::web.isInitialized) web.destroy()
         super.onDestroy()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun configureWebView() {
+    private fun configureWebView(token: String) {
         web.setBackgroundColor(Color.TRANSPARENT)
         with(web.settings) {
             javaScriptEnabled = true
@@ -130,18 +141,20 @@ class MainActivity : ComponentActivity() {
             loadWithOverviewMode = false
             setSupportZoom(false)
         }
-        web.addJavascriptInterface(Bridge(), "FluxLinkAndroid")
-
         web.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                val uri = Uri.parse(url)
-                trustedDocument = "${uri.scheme}://${uri.host}:${uri.port}" == apiOrigin
+                closeNativePort()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url == "$apiOrigin/" && view.url == url && nativePort == null) connectNativePort(view, token)
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 if (!request.isForMainFrame) return true
                 val origin = "${request.url.scheme}://${request.url.host}:${request.url.port}"
-                if (origin == apiOrigin) return false
+                if (origin == apiOrigin) return request.url.toString() != "$apiOrigin/"
+                if (!request.hasGesture() || request.url.scheme !in listOf("http", "https")) return true
                 // Anything else (e.g. a link in the UI) opens in the browser.
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, request.url))
@@ -151,6 +164,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                closeNativePort()
                 recreate() // the engine keeps running; just rebuild the UI
                 return true
             }
@@ -163,6 +177,7 @@ class MainActivity : ComponentActivity() {
                 callback: ValueCallback<Array<Uri>>,
                 params: FileChooserParams,
             ): Boolean {
+                if (view.url != "$apiOrigin/" || nativePort == null) return false
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 return try {
@@ -199,19 +214,62 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    /** Native helpers the UI calls through window.FluxLinkAndroid. */
-    inner class Bridge {
-        // The loopback document sets frame-src/frame-ancestors to none.
-        // WebView only invokes onPageStarted for the main document.
-        private fun trustedMainFrame(): Boolean = trustedDocument
+    private fun closeNativePort() {
+        val port = nativePort
+        nativePort = null
+        port?.close()
+    }
 
-        @JavascriptInterface
+    private fun connectNativePort(view: WebView, token: String) {
+        val (local, remote) = view.createWebMessageChannel()
+        val bridge = Bridge()
+        nativePort = local
+        local.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+            override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                if (nativePort !== port || view.url != "$apiOrigin/") return
+                val payload = message.data ?: return
+                if (payload.length > 1024) return
+                val request = try { JSONObject(payload) } catch (_: JSONException) { return }
+                val id = request.opt("value") as? String
+                when (request.optString("action")) {
+                    "openFile" -> if (id != null) bridge.openFile(id)
+                    "exportFile" -> if (id != null) bridge.exportFile(id)
+                    "chooseDestination" -> (request.opt("value") as? Boolean)?.let(bridge::chooseDestination)
+                    "showDownloads" -> bridge.showDownloads()
+                    "pasteUrl" -> if (id != null) {
+                        val text = if (view.hasWindowFocus()) clipboardUrl() else null
+                        port.postMessage(WebMessage(JSONObject().put("pasteId", id)
+                            .put("url", text ?: JSONObject.NULL).toString()))
+                    }
+                }
+            }
+        })
+        // Android transfers the peer only to the main frame at this exact origin.
+        val hello = JSONObject().put("kind", "fluxlink-native").put("token", token)
+            .put("destination", FileExport.destination(this))
+        view.postWebMessage(WebMessage(hello.toString(), arrayOf(remote)), Uri.parse(apiOrigin))
+    }
+
+    private fun clipboardUrl(): String? {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return null
+        val clip = clipboard.primaryClip ?: return null
+        if (clip.itemCount != 1) return null
+        val item = clip.getItemAt(0).text ?: return null
+        if (item.length > 32768) return null
+        val text = item.toString().trim()
+        if (text.any { it.isWhitespace() || it.isISOControl() }) return null
+        val uri = Uri.parse(text)
+        return text.takeIf {
+            (uri.scheme.equals("https", ignoreCase = true) || uri.scheme.equals("http", ignoreCase = true)) &&
+                !uri.host.isNullOrEmpty() && uri.userInfo == null
+        }
+    }
+
+    private inner class Bridge {
         fun openFile(id: String) {
-            if (!trustedMainFrame()) return
             val path = Admmobile.completedPath(id)
             if (path.isEmpty()) return
             runOnUiThread {
-                if (!trustedMainFrame()) return@runOnUiThread
                 val intent = FileExport.openIntent(this@MainActivity, id)
                     ?: Notifications.openFileIntent(this@MainActivity, File(path))
                 if (intent == null) {
@@ -228,9 +286,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        @JavascriptInterface
         fun exportFile(id: String) {
-            if (!trustedMainFrame()) return
             val path = Admmobile.completedPath(id)
             if (path.isEmpty()) return
             FileExport.enqueue(this@MainActivity, id, File(path)) { ok ->
@@ -240,15 +296,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        @JavascriptInterface
-        fun destination(): String =
-            if (trustedMainFrame()) FileExport.destination(this@MainActivity) else ""
-
-        @JavascriptInterface
         fun chooseDestination(useDefault: Boolean) {
-            if (!trustedMainFrame()) return
             runOnUiThread {
-                if (!trustedMainFrame()) return@runOnUiThread
                 if (useDefault) changeDestination(null)
                 else try {
                     pickDestination.launch(null)
@@ -258,9 +307,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        @JavascriptInterface
         fun showDownloads() {
-            if (!trustedMainFrame()) return
             runOnUiThread {
                 try {
                     startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

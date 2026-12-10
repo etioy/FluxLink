@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte'
   import { fly } from 'svelte/transition'
   import { cubicOut } from 'svelte/easing'
   import Icon from './Icon.svelte'
@@ -21,18 +22,25 @@
     return i >= 0 && paths.length > 1 ? routeColors[i % routeColors.length] : null
   }
   let copied = $state('')
-
-  function copy(text: string, key: string) {
-    navigator.clipboard?.writeText(text)
-    copied = key
-    setTimeout(() => (copied = ''), 1200)
+  let copyTimer: ReturnType<typeof setTimeout>
+  onDestroy(() => clearTimeout(copyTimer))
+  async function copy(text: string, key: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      copied = key
+      clearTimeout(copyTimer)
+      copyTimer = setTimeout(() => (copied = ''), 1200)
+      const message = key === 'url' || key === 'final' ? 'Link copied'
+        : key === 'curl' ? 'Command copied' : key === 'path' ? 'Path copied' : 'Copied'
+      store.toast('success', message)
+    } catch {
+      store.toast('error', 'Could not copy to clipboard')
+    }
   }
   function curl() {
     if (!job) return ''
-    const h = Object.entries(job.headers ?? {})
-      .map(([k, v]) => ` -H '${k}: ${v.replaceAll("'", "'\\''")}'`)
-      .join('')
-    return `curl -L -C -${h} -o '${job.filename.replaceAll("'", "'\\''")}' '${job.url}'`
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
+    return `curl -L -C - -o ${quote(job.filename)} -- ${quote(job.url)}`
   }
 </script>
 
@@ -87,7 +95,7 @@
       </div>
 
       <div class="detail-metrics grid grid-cols-3 gap-2">
-        {#each [['Speed', isRunning(job.status) ? speed(sp) : '—'], ['Time left', isRunning(job.status) ? eta(job.size - job.downloaded, sp) : '—'], ['Connections', isRunning(job.status) ? `${store.conns[job.id] ?? 0} / ${job.connections}` : String(job.connections)]] as [k, v] (k)}
+        {#each [['Speed', isRunning(job.status) ? speed(sp) : '—'], ['Time left', isRunning(job.status) ? eta(job.size - job.downloaded, sp) : '—'], ['Transferring', String(isRunning(job.status) ? (store.conns[job.id] ?? 0) : 0)]] as [k, v] (k)}
           <div class="rounded-xl border border-line bg-surface px-3 py-2.5">
             <div class="text-[11px] text-fg-3">{k}</div>
             <div class="num mt-0.5 truncate text-[13px] font-semibold">{v}</div>
@@ -96,6 +104,13 @@
       </div>
 
       <!-- Per-network connection statistics. -->
+      <section class="space-y-2 rounded-xl border border-line p-3" aria-label="Connection limits">
+        <h3 class="text-sm font-semibold">Connection limits</h3>
+        <p class="text-[12px] text-fg-2">
+          This download uses up to <strong>{job.connections}</strong> connections per network.
+          Shared limits are {store.settings.perHostLimit} per host and {store.settings.globalConnectionLimit} overall.
+        </p>
+      </section>
       {#if paths.length}
         <div>
           <h3 class="mb-2 text-[12px] font-semibold text-fg-2">Connections</h3>
@@ -109,12 +124,13 @@
                   <span class="min-w-0 flex-1 truncate text-fg-2" title={p.label}>{p.label || 'Default route'}</span>
                   <span class="num shrink-0 text-accent-2">{speed(p.speed)}</span>
                 </div>
+                <p class="mt-1 text-[11px] text-fg-3">{p.conns} transferring · {p.established} connected · {p.workers} workers</p>
                 {#if paths.length > 1}
                   <div class="mt-1.5 flex items-center gap-2">
                     <div class="h-1 flex-1 overflow-hidden rounded-full bg-track">
                       <div class="h-full rounded-full transition-[width] duration-300" style="width:{share}%; background:{routeColors[i % routeColors.length]}"></div>
                     </div>
-                    <span class="num w-16 text-right text-[10.5px] text-fg-3">{Math.round(share)}% · {p.conns}c</span>
+                    <span class="num w-10 text-right text-[10.5px] text-fg-3">{Math.round(share)}%</span>
                   </div>
                 {/if}
               </div>
@@ -157,7 +173,8 @@
             <dd class="mt-0.5 flex items-start gap-1.5">
               <span class="min-w-0 flex-1 break-all text-fg-2 select-text {mono ? 'num' : ''}">{value}</span>
               <button
-                class="icon-btn size-6 opacity-0 group-hover:opacity-100 focus:opacity-100"
+                class="icon-btn size-6"
+                aria-label="Copy {label.toLowerCase()}"
                 title="Copy"
                 onclick={() => copy(value, key)}
               >

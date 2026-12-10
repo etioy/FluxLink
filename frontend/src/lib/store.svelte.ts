@@ -41,10 +41,10 @@ class AppStore {
   settings = $state<Settings>({
     downloadDir: '',
     maxActive: 3,
-    defaultConnections: 8,
+    defaultConnections: 16,
     speedLimit: 0,
     maxRetries: 6,
-    perHostLimit: 16,
+    perHostLimit: 32,
     globalConnectionLimit: 32,
     userAgent: '',
     theme: 'system',
@@ -52,7 +52,6 @@ class AppStore {
     multiLink: true,
     links: ['kind:wifi', 'kind:cellular'],
     cellularConsent: true,
-    allowVpn: false,
   })
   app = $state<AppInfo | null>(null)
   /** The device's network connections (refreshed by the Network panel). */
@@ -235,6 +234,7 @@ class AppStore {
         live.add(p.id)
         const j = this.jobs[p.id]
         if (!j) throw new Error('Download missing from snapshot') // Reconnect and fetch the complete job.
+        j.elapsedSeconds = p.elapsedSeconds
         if (p.status !== 'downloading') continue
         j.status = p.status
         j.downloaded = p.downloaded
@@ -337,7 +337,9 @@ class AppStore {
     return this.run(api.pause(ids))
   }
   resume(ids: string[]) {
-    return this.run(api.resume(ids).then(() => {
+    const allowHttp = ids.some(id => /^http:\/\//i.test(this.jobs[id]?.url ?? '') && !this.jobs[id]?.allowHttp)
+    if (allowHttp && !window.confirm('Resume over unencrypted HTTP? The link and download may be read or modified in transit.')) return
+    return this.run(api.resume(ids, allowHttp).then(() => {
       if (this.filter.kind === 'status' && ['paused', 'failed', 'queued'].includes(this.filter.status)) {
         this.filter = { kind: 'all' }
       }

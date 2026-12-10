@@ -22,16 +22,12 @@
 
   let draftMode = $state<Mode | null>(null)
   let draftConsent = $state<boolean | null>(null)
-  let draftVpn = $state<boolean | null>(null)
   let saving = $state(false)
   let applied = $state(false)
-  const dirty = $derived(draftMode !== null || draftConsent !== null || draftVpn !== null)
+  const dirty = $derived(draftMode !== null || draftConsent !== null)
   let cellularConsent = $state(untrack(() => store.settings.cellularConsent))
-  let allowVpn = $state(untrack(() => store.settings.allowVpn))
-  let diagnosticsOpen = $state(false)
   $effect(() => {
     if (draftConsent === null) cellularConsent = store.settings.cellularConsent
-    if (draftVpn === null) allowVpn = store.settings.allowVpn
   })
   const mode = $derived(draftMode ?? savedMode())
   const transferredFor = (id: string) => Object.values(store.paths).flat().filter((p) => p.id === id).reduce((n, p) => n + (p.bytes ?? 0), 0)
@@ -41,25 +37,22 @@
     if (saving) return
     saving = true
     const selectors = mode === 'wifi' ? ['kind:wifi'] : mode === 'cellular' ? ['kind:cellular'] :
-      mode === 'dual' ? ['kind:wifi', 'kind:cellular', ...(allowVpn ? ['kind:vpn'] : [])] : []
+      mode === 'dual' ? ['kind:wifi', 'kind:cellular'] : []
     const current = $state.snapshot(store.settings)
-    const links = draftMode !== null
-      ? selectors
-      : current.multiLink && current.links?.includes('kind:wifi') && current.links.includes('kind:cellular')
-        ? [...current.links.filter(id => id !== 'kind:vpn'), ...(allowVpn ? ['kind:vpn'] : [])]
-        : current.links
+    const links = draftMode !== null ? selectors : current.links
     const [result] = await Promise.all([store.run(api.updateSettings({ ...current,
-      multiLink: draftMode === null ? current.multiLink : mode === 'dual', links, cellularConsent, allowVpn,
+      multiLink: draftMode === null ? current.multiLink : mode === 'dual', links, cellularConsent,
     }), 'Could not save network settings'),
     new Promise<void>(resolve => setTimeout(resolve, 350))])
     saving = false
     if (result) {
       applied = true
       store.settings = result
-      draftMode = draftConsent = draftVpn = null
+      draftMode = draftConsent = null
       store.refreshLinks()
     }
   }
+
 </script>
 
 <div class="screen-stack">
@@ -73,8 +66,6 @@
     <p class="screen-note">{{ auto: 'Downloads use the current default network.', wifi: 'Downloads use Wi-Fi only.', cellular: 'Downloads use mobile data only.', dual: 'Downloads can use Wi-Fi and mobile data together.' }[mode]}</p>
     <Toggle checked={cellularConsent} disabled={saving} onchange={(checked) => (draftConsent = cellularConsent = checked)}
       label="Allow mobile data" hint="Use your carrier plan when the selected mode permits it." />
-    <Toggle checked={allowVpn} disabled={saving} onchange={(checked) => (draftVpn = allowVpn = checked)}
-      label="Allow VPN" hint="When a VPN is active, permitted traffic stays on the VPN." />
     {#if mode === 'cellular' && !cellularConsent}
       <p class="screen-note text-warn">Mobile-only downloads wait for your consent.</p>
     {/if}
@@ -111,21 +102,6 @@
     {/each}
   </section>
 
-  <details class="clay-panel diagnostics-panel" bind:open={diagnosticsOpen}>
-    <summary>Advanced diagnostics</summary>
-    <div class="diagnostics-list">
-      {#each store.links as link (link.id)}
-        <article>
-          <strong>{friendlyLabel(link.kind)}</strong>
-          <span>{Object.values(store.paths).flat().filter(p => p.id === link.id).reduce((n,p) => n+p.workers,0)} allocated · {Object.values(store.paths).flat().filter(p => p.id === link.id).reduce((n,p) => n+p.established,0)} established · {store.linkConnections[link.id] ?? 0} transferring</span>
-          <span>{link.state ?? 'unknown'} · {link.enabled ? 'eligible' : 'inactive'}{link.policyBlocked ? ' · policy blocked' : ''}</span>
-          <small>DNS: {link.dnsServers?.length ? link.dnsServers.join(', ') : 'not reported'} · interface: {link.name || 'not reported'} · handle: {link.id}</small>
-        </article>
-      {:else}
-        <p class="screen-note">No network diagnostics are available.</p>
-      {/each}
-    </div>
-  </details>
 </div>
 
 {#snippet device(kind: string, label: string, status: string, badge: string, rate: number, conns: number, transferred: number)}

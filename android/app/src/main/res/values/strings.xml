@@ -27,4 +27,7 @@
     <string name="no_app_to_open">No app can open this file</string>
     <string name="export_complete">File exported</string>
     <string name="export_failed">File export failed</string>
+    <string name="notif_elapsed">Elapsed %1$s</string>
+    <string name="notif_longest_elapsed">Longest elapsed %1$s</string>
+    <string name="notif_total_time">Total %1$s</string>
 </resources>

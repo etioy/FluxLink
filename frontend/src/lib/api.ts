@@ -16,6 +16,7 @@ export interface Backend {
   reconnectEvents(): void
   getState(signal?: AbortSignal): Promise<State>
   addDownload(req: AddRequest): Promise<Job>
+  pasteUrl(): Promise<string | null>
   probe(url: string, headers?: Record<string, string>): Promise<ProbeResult>
   /** Probes asynchronously; results arrive as `probe:result` events. */
   probeMany(session: string, urls: string[]): Promise<void>
@@ -23,7 +24,7 @@ export interface Backend {
   importFile(): Promise<ImportItem[]>
   createBatch(req: BatchRequest): Promise<Batch>
   pause(ids: string[]): Promise<void>
-  resume(ids: string[]): Promise<void>
+  resume(ids: string[], allowHttp?: boolean): Promise<void>
   remove(ids: string[], deleteFiles: boolean): Promise<void>
   retryFailed(batchId: string): Promise<void>
   openFile(id: string): Promise<void>
@@ -43,33 +44,59 @@ export interface Backend {
   on(event: string, cb: (data: any) => void): () => void
 }
 
-/** Native helpers injected by the Android app (MainActivity). */
-interface AndroidBridge {
-  openFile(id: string): void
-  exportFile(id: string): void
-  destination(): string
-  chooseDestination(useDefault: boolean): void
-  showDownloads(): void
-}
-
 declare global {
   interface Window {
-    FluxLinkAndroid?: AndroidBridge
     /** Called by Android's back button; returns true if the UI handled it. */
     __admBack?: () => boolean
   }
 }
 
+function receiveNativePort(): Promise<{ token: string; port: MessagePort; destination: string }> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      window.removeEventListener('message', receive)
+      reject(new Error('Android native bridge unavailable'))
+    }, 10000)
+    function receive(event: MessageEvent) {
+      if (event.source !== null || event.ports.length !== 1 || typeof event.data !== 'string') return
+      let hello
+      try { hello = JSON.parse(event.data) } catch { return }
+      if (hello?.kind !== 'fluxlink-native' || typeof hello.token !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(hello.token) || typeof hello.destination !== 'string') return
+      clearTimeout(timeout)
+      window.removeEventListener('message', receive)
+      resolve({ token: hello.token, port: event.ports[0], destination: hello.destination })
+    }
+    window.addEventListener('message', receive)
+  })
+}
+
 async function createAndroidBackend(): Promise<Backend> {
-  const token = new URLSearchParams(location.hash.replace(/^#/, '')).get('token') ?? ''
-  if (!token) throw new Error('Android API capability missing')
-  const auth = { Authorization: `Bearer ${token}` }
+  const native = await receiveNativePort()
+  const auth = { Authorization: `Bearer ${native.token}` }
   const res = await fetch('api/ping', { cache: 'no-store', headers: auth })
   if (!res.ok) throw new Error(`Android engine unavailable (${res.status} ${res.statusText})`)
   const ping = await res.json()
   if (ping.kind !== 'android') throw new Error('Unexpected API kind; expected Android loopback API')
-  const android = window.FluxLinkAndroid
-  if (!android) throw new Error('Android native bridge unavailable')
+  let destination = native.destination
+  let pasteId = 0
+  let pendingPaste: { id: string; complete: (url: string | null) => void } | undefined
+  native.port.onmessage = (event) => {
+    if (typeof event.data !== 'string') return
+    try {
+      const update = JSON.parse(event.data)
+      if (pendingPaste && update?.pasteId === pendingPaste.id &&
+          (update.url === null || typeof update.url === 'string')) {
+        pendingPaste.complete(update.url)
+        return
+      }
+      if (typeof update?.destination !== 'string') return
+      destination = update.destination
+      window.dispatchEvent(new Event('destinationchange'))
+    } catch { /* Reject malformed messages. */ }
+  }
+  const nativeAction = (action: string, value?: string | boolean) =>
+    native.port.postMessage(JSON.stringify({ action, value }))
 
   async function call<T = any>(method: string, ...args: unknown[]): Promise<T> {
     return request(method, args)
@@ -141,6 +168,26 @@ async function createAndroidBackend(): Promise<Backend> {
     reconnectEvents: () => eventController?.abort(),
     getState: (signal) => request('GetState', [], signal),
     addDownload: (r) => call('AddDownload', r),
+    pasteUrl: () => new Promise((resolve, reject) => {
+      pendingPaste?.complete(null)
+      const id = String(++pasteId)
+      const timer = setTimeout(() => {
+        pendingPaste = undefined
+        reject(new Error('Clipboard request timed out'))
+      }, 3000)
+      pendingPaste = { id, complete: (url) => {
+        clearTimeout(timer)
+        pendingPaste = undefined
+        resolve(url)
+      } }
+      try {
+        nativeAction('pasteUrl', id)
+      } catch (error) {
+        clearTimeout(timer)
+        pendingPaste = undefined
+        reject(error)
+      }
+    }),
     probe: (u, h) => call('Probe', u, h ?? {}),
     probeMany: (s, u) => call('ProbeMany', s, u),
     importFile: () =>
@@ -162,18 +209,18 @@ async function createAndroidBackend(): Promise<Backend> {
       }),
     createBatch: (r) => call('CreateBatch', r),
     pause: (ids) => call('Pause', ids),
-    resume: (ids) => call('Resume', ids),
+    resume: (ids, allowHttp = false) => call('Resume', ids, allowHttp),
     remove: (ids, del) => call('Remove', ids, del),
     retryFailed: (b) => call('RetryFailed', b),
     openFile: async (id) => {
-      android.openFile(id)
+      nativeAction('openFile', id)
     },
     exportFile: async (id) => {
-      android.exportFile(id)
+      nativeAction('exportFile', id)
     },
-    destination: () => android.destination(),
-    chooseDestination: (useDefault) => android.chooseDestination(useDefault),
-    showDownloads: async () => android.showDownloads(),
+    destination: () => destination,
+    chooseDestination: (useDefault) => nativeAction('chooseDestination', useDefault),
+    showDownloads: async () => nativeAction('showDownloads'),
     updateSettings: (s) => call('UpdateSettings', s),
     setSpeedLimit: (b) => call('SetSpeedLimit', b),
     diskFree: (d) => call('DiskFree', d),

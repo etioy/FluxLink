@@ -44,14 +44,14 @@ type Listener interface {
 	// OnActiveChanged fires when the number of running downloads changes.
 	OnActiveChanged(active int)
 	// OnProgress fires a few times per second while downloads run.
-	OnProgress(active int, bytesPerSec int64, downloaded int64, total int64)
+	OnProgress(active int, bytesPerSec int64, downloaded int64, total int64, elapsedSeconds int64)
 	// OnDownloadComplete fires for every finished file.
-	OnDownloadComplete(id string, filename string, path string, inBatch bool)
+	OnDownloadComplete(id string, filename string, path string, inBatch bool, elapsedSeconds int64)
 	OnDeleteExport(id string)
 	// OnMultiLinkChanged tells the app whether to keep extra networks (e.g.
 	// mobile data next to Wi-Fi) connected for multi-link downloads.
 	OnMultiLinkChanged(enabled bool)
-	OnNetworkPolicyChanged(enabled bool, cellularConsent bool, vpnAllowed bool)
+	OnNetworkPolicyChanged(enabled bool, cellularConsent bool)
 }
 
 type DNSResolver interface {
@@ -100,7 +100,9 @@ func Start(dataDir, downloadDir, stateKey string) (string, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", err
 	}
-	_ = os.MkdirAll(downloadDir, 0o755)
+	if err := os.MkdirAll(downloadDir, 0o700); err != nil {
+		return "", err
+	}
 	// The engine reads these for defaults and "~" expansion.
 	os.Setenv("ADM_DOWNLOAD_DIR", downloadDir)
 	if os.Getenv("HOME") == "" {
@@ -143,8 +145,8 @@ func Start(dataDir, downloadDir, stateKey string) (string, error) {
 	e.srv = &http.Server{Handler: httpapi.Handler(cfg, e.svc, e.hub, assets), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = e.srv.Serve(ln) }()
 
-	// Keep the bearer capability out of HTTP request URLs and server logs. The
-	// frontend reads the fragment and sends it in Authorization headers.
+	// Native-only bootstrap descriptor. Android extracts the capability and
+	// loads the bare origin before handing the token to the main-frame port.
 	e.url = fmt.Sprintf("http://127.0.0.1:%d/#token=%s", ln.Addr().(*net.TCPAddr).Port, token)
 	eng = e
 	return e.url, nil
@@ -175,11 +177,11 @@ func SetListener(l Listener) {
 		e.listener = l
 		e.lastActive = -1 // force an initial OnActiveChanged
 		e.mu.Unlock()
-		e.notifyActive()
+		e.notifyActive(false)
 		if l != nil {
 			s := e.m.Settings()
 			l.OnMultiLinkChanged(s.MultiLink)
-			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent, s.AllowVPN)
+			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent)
 		}
 	}
 }
@@ -279,6 +281,14 @@ func ActiveCount() int {
 	return 0
 }
 
+// HasQueued reports whether another queued download can take over the service.
+func HasQueued() bool {
+	if e := current(); e != nil {
+		return e.m.HasQueued()
+	}
+	return false
+}
+
 // CompletedPath returns the file path of a finished download, or "".
 func CompletedPath(id string) string {
 	if e := current(); e != nil {
@@ -340,14 +350,14 @@ func (e *engine) getListener() Listener {
 	return e.listener
 }
 
-func (e *engine) notifyActive() {
+func (e *engine) notifyActive(force bool) {
 	n := e.m.ActiveCount()
 	e.mu.Lock()
 	l := e.listener
 	changed := n != e.lastActive
 	e.lastActive = n
 	e.mu.Unlock()
-	if l != nil && changed {
+	if l != nil && (changed || force) {
 		l.OnActiveChanged(n)
 	}
 }
@@ -357,7 +367,11 @@ type events struct{ e *engine }
 
 func (x events) Emit(name string, data any) {
 	e := x.e
-	e.hub.Emit(name, data)
+	if job, ok := data.(core.Job); ok {
+		e.hub.Emit(name, job.PublicView())
+	} else {
+		e.hub.Emit(name, data)
+	}
 	l := e.getListener()
 	if l == nil {
 		return
@@ -367,6 +381,7 @@ func (x events) Emit(name string, data any) {
 		if list, ok := data.([]core.Progress); ok {
 			var speed float64
 			var done, total int64
+			elapsed := int64(-1)
 			var active int
 			allSizesKnown := true
 			for _, p := range list {
@@ -374,6 +389,7 @@ func (x events) Emit(name string, data any) {
 					continue
 				}
 				active++
+				elapsed = max(elapsed, p.ElapsedSeconds)
 				speed += p.Speed
 				done += p.Downloaded
 				if p.Size > 0 {
@@ -385,11 +401,11 @@ func (x events) Emit(name string, data any) {
 			if !allSizesKnown {
 				total = 0 // An aggregate percentage is undefined if any size is unknown.
 			}
-			l.OnProgress(active, int64(speed), done, total)
+			l.OnProgress(active, int64(speed), done, total, elapsed)
 		}
 	case core.EventDone:
 		if j, ok := data.(core.Job); ok {
-			l.OnDownloadComplete(j.ID, j.Filename, j.Path(), j.BatchID != "")
+			l.OnDownloadComplete(j.ID, j.Filename, j.Path(), j.BatchID != "", j.TotalSeconds())
 		}
 	case core.EventDeleteExport:
 		if ids, ok := data.([]string); ok {
@@ -400,16 +416,16 @@ func (x events) Emit(name string, data any) {
 	case core.EventSettings:
 		if s, ok := data.(core.Settings); ok {
 			l.OnMultiLinkChanged(s.MultiLink)
-			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent, s.AllowVPN)
+			l.OnNetworkPolicyChanged(wantsCellular(s), s.CellularConsent)
 		}
 	}
 	if name == core.EventJob || name == core.EventProgress || name == core.EventRemoved {
-		e.notifyActive()
+		e.notifyActive(name == core.EventRemoved)
 	}
 }
 
 func randomToken() (string, error) {
-	var b [16]byte
+	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}

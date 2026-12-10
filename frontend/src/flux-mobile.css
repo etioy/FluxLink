@@ -72,7 +72,17 @@
 .download-card { min-width: 0; overflow: hidden; padding: 2px 0; }
 .file-top, .file-progress { min-width: 0; }
 .file-heading { min-width: 0; min-height: 48px; flex: 1; display: flex; align-items: center; text-align: start; gap: 8px; padding-left: 8px; }
-.filename { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; font-weight: 650; line-height: 1.24; }
+.filename {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.24;
+}
 .file-status, .file-metrics { color: var(--text-2); font-size: 13px; }
 .file-status { display: block; }
 .file-progress { padding: 0 9px 6px; }
@@ -95,12 +105,6 @@
 .download-stats dd { font-weight: 650; font-size: 16px; }
 .network-entry { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
 .network-reading { overflow-wrap: anywhere; font-size: 12px; color: var(--text-3); }
-.diagnostics-panel { padding: 0 10px; }
-.diagnostics-panel summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 650; }
-.diagnostics-list { display: grid; gap: 8px; padding: 0 0 10px; }
-.diagnostics-list article { display: grid; gap: 2px; padding: 8px; border-radius: 10px; background: var(--clay-recess); color: var(--text-2); font-size: 12px; }
-.diagnostics-list article strong { color: var(--text); }
-.diagnostics-list article small { overflow-wrap: anywhere; color: var(--text-3); font-size: 11px; }
 .status-icon { display: grid; place-items: center; width: 34px; height: 34px; flex-shrink: 0; border-radius: 11px; background: var(--clay-select); color: var(--accent-hi); }
 .network-rate { flex-shrink: 0; text-align: end; }
 .clay-options { display: flex; gap: 4px; flex-wrap: wrap; }
@@ -218,8 +222,6 @@
 }
 @keyframes apply-spin { to { transform: rotate(1turn); } }
 @keyframes apply-confirm { from { opacity: 0; transform: translateY(2px); } }
-.diagnostics-panel { border-radius: 17px; background: var(--mock-control); }
-.diagnostics-panel summary { justify-content: center; color: var(--text); }
 .settings-group { padding: 7px 14px; }
 .settings-row > span:first-child { min-width: 0; }
 .settings-row strong { font-weight: 650; }

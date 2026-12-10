@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/StrStark/advance-download-manager/internal/nettransport"
@@ -47,6 +49,7 @@ type AddRequest struct {
 	Connections int               `json:"connections"`
 	Headers     map[string]string `json:"headers"`
 	Paused      bool              `json:"paused"`
+	AllowHTTP   bool              `json:"allowHttp"`
 	// Hints from a previous probe so the list looks right immediately.
 	Size int64 `json:"size"`
 }
@@ -98,19 +101,30 @@ type Manager struct {
 	dirty    bool
 	closing  bool
 
-	client      *http.Client
-	router      Router
-	privateRoot string
-	persistMu   sync.Mutex
-	limiter     *Limiter
-	store       *Store
-	emit        Emitter
-	wake        chan struct{}
-	connMu      sync.Mutex
-	connTotal   int
-	connHosts   map[string]int
-	connWake    chan struct{}
+	client          *http.Client
+	router          Router
+	privateRoot     string
+	persistMu       sync.Mutex
+	limiter         *Limiter
+	store           *Store
+	emit            Emitter
+	wake            chan struct{}
+	connMu          sync.Mutex
+	connTotal       int
+	readTestRunning bool // guarded by mu
+	connHosts       map[string]int
+	connNetworks    map[string]int
+	connSharedUntil map[string]time.Time
+	connWake        chan struct{}
+	diagnostics     atomic.Bool
+
+	comparisonCooldowns map[string]time.Time // guarded by mu
+	cancelComparison    context.CancelFunc   // guarded by mu
+	comparisonProgress  *ComparisonProgress  // guarded by mu
 }
+
+// SetDiagnostics controls instrumentation for new requests in this process.
+func (m *Manager) SetDiagnostics(enabled bool) { m.diagnostics.Store(enabled) }
 
 func DefaultSettings() Settings {
 	dir := os.Getenv("ADM_DOWNLOAD_DIR")
@@ -121,9 +135,9 @@ func DefaultSettings() Settings {
 	settings := Settings{
 		DownloadDir:           dir,
 		MaxActive:             3,
-		DefaultConnections:    8,
+		DefaultConnections:    16,
 		MaxRetries:            6,
-		PerHostLimit:          16,
+		PerHostLimit:          32,
 		GlobalConnectionLimit: 32,
 		Theme:                 "system",
 		CategorizeByType:      false,
@@ -142,28 +156,35 @@ func NewManager(store *Store, emit Emitter) *Manager {
 	}
 	transport := nettransport.NewDirect(nil)
 	return &Manager{
-		jobs:      map[string]*Job{},
-		batches:   map[string]*Batch{},
-		runners:   map[string]*runner{},
-		settings:  DefaultSettings(),
-		client:    &http.Client{Transport: transport, CheckRedirect: SafeRedirect},
-		limiter:   NewLimiter(0),
-		store:     store,
-		emit:      emit,
-		wake:      make(chan struct{}, 1),
-		connHosts: map[string]int{},
-		connWake:  make(chan struct{}),
+		jobs:            map[string]*Job{},
+		batches:         map[string]*Batch{},
+		runners:         map[string]*runner{},
+		settings:        DefaultSettings(),
+		client:          &http.Client{Transport: transport, CheckRedirect: SafeRedirect},
+		limiter:         NewLimiter(0),
+		store:           store,
+		emit:            emit,
+		wake:            make(chan struct{}, 1),
+		connHosts:       map[string]int{},
+		connNetworks:    map[string]int{},
+		connSharedUntil: map[string]time.Time{},
+		connWake:        make(chan struct{}),
 	}
 }
 
-func (m *Manager) acquireConnection(ctx context.Context, host string) bool {
+func (s Settings) independentNetworkBudgets() bool {
+	return s.MultiLink && s.CellularConsent &&
+		s.GlobalConnectionLimit >= dualNetworkWorkers && s.PerHostLimit >= dualNetworkWorkers &&
+		slices.Contains(s.Links, "kind:wifi") && slices.Contains(s.Links, "kind:cellular")
+}
+
+func (m *Manager) acquireConnection(ctx context.Context, host, network string) bool {
 	for {
 		if ctx.Err() != nil {
 			return false
 		}
-		settings := m.settingsCopy()
 		m.connMu.Lock()
-		if m.reserveConnectionLocked(host, settings) {
+		if m.reserveConnectionLocked(host, network, m.settingsCopy()) {
 			m.connMu.Unlock()
 			return true
 		}
@@ -177,24 +198,64 @@ func (m *Manager) acquireConnection(ctx context.Context, host string) bool {
 	}
 }
 
-func (m *Manager) tryConnection(host string) bool {
-	settings := m.settingsCopy()
+func (m *Manager) tryConnection(host, network string) bool {
 	m.connMu.Lock()
 	defer m.connMu.Unlock()
-	return m.reserveConnectionLocked(host, settings)
+	return m.reserveConnectionLocked(host, network, m.settingsCopy())
 }
 
-func (m *Manager) reserveConnectionLocked(host string, settings Settings) bool {
+func (m *Manager) reserveConnectionLocked(host, network string, settings Settings) bool {
 	if (settings.GlobalConnectionLimit > 0 && m.connTotal >= settings.GlobalConnectionLimit) ||
 		(settings.PerHostLimit > 0 && m.connHosts[host] >= settings.PerHostLimit) {
 		return false
 	}
+	if settings.independentNetworkBudgets() {
+		if (network == "wifi" || network == "cellular") && m.connNetworks[network] >= maxJobWorkers {
+			return false
+		}
+		if m.connHosts[host] >= maxJobWorkers && time.Now().Before(m.connSharedUntil[host]) {
+			return false
+		}
+	}
 	m.connTotal++
 	m.connHosts[host]++
+	m.connNetworks[network]++
 	return true
 }
 
-func (m *Manager) releaseConnection(host string) {
+// A server that explicitly throttles requests gets the original shared cap.
+// Active requests keep their leases and drain naturally.
+func (m *Manager) noteServerThrottle(host string, err error) {
+	var response *httpError
+	if !errors.As(err, &response) || (response.code != http.StatusTooManyRequests &&
+		(response.code != http.StatusServiceUnavailable || response.retryAfter == "")) {
+		return
+	}
+	m.connMu.Lock()
+	defer m.connMu.Unlock()
+	if !m.settingsCopy().independentNetworkBudgets() {
+		return
+	}
+	now := time.Now()
+	for key, until := range m.connSharedUntil {
+		if !now.Before(until) {
+			delete(m.connSharedUntil, key)
+		}
+	}
+	delay := time.Minute
+	retryAfter := strings.TrimSpace(response.retryAfter)
+	if seconds, err := time.ParseDuration(retryAfter + "s"); err == nil {
+		delay = max(delay, seconds)
+	} else if when, err := http.ParseTime(retryAfter); err == nil {
+		delay = max(delay, when.Sub(now))
+	}
+	delay = min(delay, 5*time.Minute)
+	if until := now.Add(delay); until.After(m.connSharedUntil[host]) {
+		m.connSharedUntil[host] = until
+	}
+}
+
+func (m *Manager) releaseConnection(host, network string) {
 	m.connMu.Lock()
 	if m.connTotal > 0 {
 		m.connTotal--
@@ -204,9 +265,28 @@ func (m *Manager) releaseConnection(host string) {
 	} else {
 		m.connHosts[host] = n - 1
 	}
+	if n := m.connNetworks[network]; n <= 1 {
+		delete(m.connNetworks, network)
+	} else {
+		m.connNetworks[network] = n - 1
+	}
+	m.wakeConnectionsLocked()
+	m.connMu.Unlock()
+}
+
+func (m *Manager) wakeConnectionsLocked() {
 	close(m.connWake)
 	m.connWake = make(chan struct{})
-	m.connMu.Unlock()
+}
+
+// ProbeOnRoute accounts for a user-initiated preview alongside downloads.
+func (m *Manager) ProbeOnRoute(ctx context.Context, route Route, rawURL string, headers map[string]string) (ProbeResult, error) {
+	host := jobHost(rawURL)
+	if !m.acquireConnection(ctx, host, route.Kind) {
+		return ProbeResult{}, ctx.Err()
+	}
+	defer m.releaseConnection(host, route.Kind)
+	return Probe(ctx, route.Client, rawURL, headers)
 }
 
 // SetEmitter swaps the event sink.
@@ -381,7 +461,25 @@ func (m *Manager) Job(id string) (Job, bool) {
 func (m *Manager) ActiveCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.runners)
+	count := 0
+	for id := range m.runners {
+		if m.jobs[id] != nil {
+			count++
+		}
+	}
+	return count
+}
+
+// HasQueued reports whether the foreground service should bridge a handoff.
+func (m *Manager) HasQueued() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, job := range m.jobs {
+		if job.Status == StatusQueued {
+			return true
+		}
+	}
+	return false
 }
 
 // Client exposes the shared HTTP client (used for probing from the UI).
@@ -460,8 +558,8 @@ func (m *Manager) AddBatch(req BatchRequest) (Batch, error) {
 
 func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 	u := strings.TrimSpace(req.URL)
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		return nil, errors.New("only http and https URLs are supported")
+	if err := validateDownloadURL(u, req.Headers, req.AllowHTTP || m.privateRoot == ""); err != nil {
+		return nil, err
 	}
 	dir := req.Dir
 	if dir == "" {
@@ -491,6 +589,7 @@ func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 		Status:      StatusQueued,
 		Connections: conns,
 		Headers:     req.Headers,
+		AllowHTTP:   req.AllowHTTP,
 		Position:    m.nextPositionLocked(),
 		CreatedAt:   now(),
 	}
@@ -551,12 +650,20 @@ func (m *Manager) Pause(ids []string) {
 
 // Resume re-queues paused or failed jobs.
 func (m *Manager) Resume(ids []string) {
+	m.ResumeConfirmed(ids, false)
+}
+
+// ResumeConfirmed allows the UI to explicitly authorize a legacy HTTP job.
+func (m *Manager) ResumeConfirmed(ids []string, allowHTTP bool) {
 	m.mu.Lock()
 	var views []Job
 	for _, id := range ids {
 		j, ok := m.jobs[id]
 		if !ok || (j.Status != StatusPaused && j.Status != StatusFailed) {
 			continue
+		}
+		if allowHTTP && strings.HasPrefix(j.URL, "http://") && validateDownloadURL(j.URL, j.Headers, true) == nil {
+			j.AllowHTTP = true
 		}
 		// A runner that is still winding down will see Queued and leave it.
 		j.Status = StatusQueued
@@ -575,7 +682,12 @@ func (m *Manager) Resume(ids []string) {
 func (m *Manager) Remove(ids []string, deleteFiles bool) {
 	m.mu.Lock()
 	var stop []*runner
-	var paths []string
+	type stagedRemoval struct {
+		job     Job
+		runner  *runner
+		partial bool
+	}
+	var files []stagedRemoval
 	var exports []string
 	removed := map[string]bool{}
 	for _, id := range ids {
@@ -583,13 +695,14 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 		if !ok {
 			continue
 		}
-		if r := m.runners[id]; r != nil {
+		r := m.runners[id]
+		if r != nil {
 			stop = append(stop, r)
 		}
 		if j.Status != StatusCompleted {
-			paths = append(paths, j.PartPath())
+			files = append(files, stagedRemoval{job: *j, runner: r, partial: true})
 		} else if deleteFiles {
-			paths = append(paths, j.Path())
+			files = append(files, stagedRemoval{job: *j})
 			exports = append(exports, id)
 		}
 		delete(m.jobs, id)
@@ -616,8 +729,26 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 		for _, r := range stop {
 			<-r.done
 		}
-		for _, p := range paths {
-			_ = os.Remove(p)
+		for _, file := range files {
+			if file.runner != nil && file.runner.stagedName != "" {
+				file.job.Filename = file.runner.stagedName
+			} else if file.partial && !file.job.Probed {
+				continue
+			}
+			partial, err := partialName(&file.job)
+			if err != nil {
+				continue
+			}
+			root, err := m.openJobRoot(&file.job, false)
+			if err != nil {
+				continue
+			}
+			name := file.job.Filename
+			if file.partial {
+				name = partial
+			}
+			_ = root.Remove(name)
+			_ = root.Close()
 		}
 	}
 	if len(stop) > 0 {
@@ -683,7 +814,7 @@ func (m *Manager) UpdateSettings(s Settings) Settings {
 	}
 	s.DefaultConnections = min(s.DefaultConnections, 32)
 	if s.PerHostLimit <= 0 {
-		s.PerHostLimit = 16
+		s.PerHostLimit = 32
 	}
 	s.PerHostLimit = min(s.PerHostLimit, 128)
 	if s.GlobalConnectionLimit <= 0 {
@@ -697,6 +828,9 @@ func (m *Manager) UpdateSettings(s Settings) Settings {
 	m.settings = s
 	m.dirty = true
 	m.mu.Unlock()
+	m.connMu.Lock()
+	m.wakeConnectionsLocked()
+	m.connMu.Unlock()
 	m.limiter.SetRate(s.SpeedLimit)
 	m.emit.Emit(EventSettings, s)
 	m.kick()
@@ -848,7 +982,7 @@ func (m *Manager) finishRunner(r *runner, err error) {
 		j.Error = err.Error()
 		j.Retries++
 	default:
-		if ferr := m.finalizeLocked(j); ferr != nil {
+		if ferr := m.finalizeLocked(j, r.stagedInfo); ferr != nil {
 			j.Status = StatusFailed
 			j.Error = ferr.Error()
 		} else {
@@ -870,13 +1004,36 @@ func (m *Manager) finishRunner(r *runner, err error) {
 	m.kick()
 }
 
-func (m *Manager) finalizeLocked(j *Job) error {
-	part := j.PartPath()
-	if _, err := os.Stat(j.Path()); err == nil {
-		// Something appeared at the target while we were downloading.
-		j.Filename = uniqueName(j.Dir, j.Filename)
+func (m *Manager) finalizeLocked(j *Job, written os.FileInfo) error {
+	part, err := partialName(j)
+	if err != nil {
+		return err
 	}
-	return os.Rename(part, j.Path())
+	root, err := m.openJobRoot(j, false)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(part)
+	if err != nil {
+		return err
+	}
+	if written == nil || !info.Mode().IsRegular() || !os.SameFile(written, info) {
+		return errors.New("partial download changed before finalization")
+	}
+
+	name := j.Filename
+	for range 16 {
+		err = moveCompleted(root, part, name)
+		if !errors.Is(err, fs.ErrExist) {
+			if err == nil {
+				j.Filename = name
+			}
+			return err
+		}
+		name = uniqueName(j.Dir, j.Filename)
+	}
+	return errors.New("could not reserve a destination for the completed download")
 }
 
 func (m *Manager) tickProgress() {
@@ -895,10 +1052,18 @@ func (m *Manager) tickProgress() {
 		d := r.downloaded.Load()
 		p := Progress{
 			ID: id, Status: j.Status, Downloaded: d, Size: j.Size,
-			Segments: r.segments(), Conns: int(r.conns.Load()),
+			ElapsedSeconds: elapsedSinceAdded(j.CreatedAt, t.UnixMilli()),
+			Segments:       r.segments(), Conns: int(r.conns.Load()),
 		}
 		if rs := r.routesPtr.Load(); rs != nil {
 			p.Paths = rs.stats(t, j.Status == StatusDownloading && p.Conns > 0)
+			if m.diagnostics.Load() {
+				owned := r.ownedRanges()
+				for i := range p.Paths {
+					ranges := owned[p.Paths[i].ID]
+					p.Paths[i].OwnedRanges = &ranges
+				}
+			}
 			p.Conns = 0
 			for _, path := range p.Paths {
 				p.Speed += path.Speed

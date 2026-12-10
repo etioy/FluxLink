@@ -26,17 +26,17 @@ type recorder struct {
 }
 
 func (r *recorder) OnActiveChanged(n int) { r.mu.Lock(); r.active = append(r.active, n); r.mu.Unlock() }
-func (r *recorder) OnProgress(int, int64, int64, int64) {
+func (r *recorder) OnProgress(int, int64, int64, int64, int64) {
 	r.mu.Lock()
 	r.progress++
 	r.mu.Unlock()
 }
-func (r *recorder) OnMultiLinkChanged(bool)                 {}
-func (r *recorder) OnNetworkPolicyChanged(bool, bool, bool) {}
+func (r *recorder) OnMultiLinkChanged(bool)           {}
+func (r *recorder) OnNetworkPolicyChanged(bool, bool) {}
 
 func (r *recorder) OnDeleteExport(string) {}
 
-func (r *recorder) OnDownloadComplete(id, name, path string, inBatch bool) {
+func (r *recorder) OnDownloadComplete(id, name, path string, inBatch bool, elapsedSeconds int64) {
 	r.mu.Lock()
 	r.done = append(r.done, path)
 	r.mu.Unlock()
@@ -86,7 +86,7 @@ func TestAndroidEntryPoint(t *testing.T) {
 	}
 
 	// Add it through the API like the UI would.
-	body := `[{"url":"` + src.URL + `/file.bin","connections":4}]`
+	body := `[{"url":"` + src.URL + `/file.bin","connections":4,"allowHttp":true}]`
 	req, _ = http.NewRequest(http.MethodPost, base+"/api/call/AddDownload", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")

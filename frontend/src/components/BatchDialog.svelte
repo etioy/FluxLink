@@ -21,14 +21,14 @@
     dir?: string
     size: number
     category: string
-    status: 'pending' | 'ok' | 'error'
+    status: 'pending' | 'ok' | 'http' | 'error'
     error?: string
     resumable?: boolean
   }
 
   let step = $state<'source' | 'review'>('source')
-  let tab = $state(initialTab)
-  let pasteText = $state(initialText)
+  let tab = $state(untrack(() => initialTab))
+  let pasteText = $state(untrack(() => initialText))
   let pattern = $state('')
   let imported = $state<ImportItem[]>([])
   let importName = $state('')
@@ -109,8 +109,11 @@
   })
 
   function probeAll() {
-    for (const it of items) {
-      it.status = 'pending'
+    const previewable: number[] = []
+    for (const [index, it] of items.entries()) {
+      const plaintext = /^http:\/\//i.test(it.url)
+      it.status = plaintext ? 'http' : 'pending'
+      if (!plaintext) previewable.push(index)
       it.error = undefined
     }
     session = Math.random().toString(36).slice(2)
@@ -118,7 +121,7 @@
     const mine = session
     unsub = api.on('probe:result', (d: { session: string; index: number; result: ProbeResult }) => {
       if (d.session !== mine) return
-      const it = items[d.index]
+      const it = items[previewable[d.index]]
       if (!it) return
       const r = d.result
       if (r.error) {
@@ -132,7 +135,7 @@
         it.resumable = r.resumable
       }
     })
-    api.probeMany(mine, items.map((i) => i.url))
+    if (previewable.length) api.probeMany(mine, previewable.map(i => items[i].url))
   }
   onDestroy(() => unsub?.())
 
@@ -219,6 +222,8 @@
 
   async function submit() {
     if (!chosen.length || submitting) return
+    const hasHTTP = chosen.some(i => /^http:\/\//i.test(items[i].url))
+    if (hasHTTP && !window.confirm('Some selected links use unencrypted HTTP. These links and their downloads may be read or modified in transit. Continue?')) return
     submitting = true
     const used = new Map<string, number>()
     const reqItems = chosen.map((i, pos) => {
@@ -232,10 +237,11 @@
       const it = items[i]
       return {
         url: it.url,
+        allowHttp: /^http:\/\//i.test(it.url),
         filename: fn,
         dir: it.dir,
         size: it.size > 0 ? it.size : 0,
-        connections: it.resumable === false ? 1 : 0,
+        connections: 0,
       }
     })
     const b = await store.run(
@@ -293,7 +299,6 @@
         bind:value={pasteText}
         placeholder={'Paste links, or any text containing links.\n\nhttps://example.com/files/part1.zip\nhttps://example.com/files/part2.zip\nhttps://cdn.example.org/photos/img[001-040].jpg'}
         spellcheck="false"
-        autofocus
       ></textarea>
       <p class="mt-2 text-[12px] text-fg-3">
         {#if pasted.length}
@@ -304,7 +309,7 @@
         {/if}
       </p>
     {:else if tab === 'pattern'}
-      <input class="field font-mono text-[12.5px]" bind:value={pattern} placeholder="https://example.com/gallery/img[001-120].jpg" spellcheck="false" autofocus />
+      <input class="field font-mono text-[12.5px]" bind:value={pattern} placeholder="https://example.com/gallery/img[001-120].jpg" spellcheck="false" />
       <div class="mt-2.5 flex flex-wrap gap-1.5">
         {#each [['[1-50]', 'numbers'], ['[001-250]', 'zero-padded'], ['[0-100:5]', 'with step'], ['[a-z]', 'letters']] as [ex, desc] (ex)}
           <button class="chip" onclick={() => (pattern = (pattern || 'https://example.com/file') + ex)} title="Insert {desc} range">
@@ -417,6 +422,8 @@
                 <Icon name="loader" size={13} class="animate-spin text-fg-3" />
               {:else if it.status === 'error'}
                 <span class="truncate text-bad" title={it.error}>{it.error?.replace('server returned ', '') ?? 'Error'}</span>
+              {:else if it.status === 'http'}
+                <span class="text-warn" title="This link requires confirmation before connecting">HTTP</span>
               {:else if it.resumable === false}
                 <span class="text-warn" title="Server does not support resuming">No resume</span>
               {:else}

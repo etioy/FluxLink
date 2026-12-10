@@ -4,11 +4,12 @@
   import SegmentBar from './SegmentBar.svelte'
   import { store, isRunning } from '../lib/store.svelte'
   import { api } from '../lib/api'
-  import { bytes, eta, percent, speed } from '../lib/format'
+  import { bytes, duration, eta, percent, speed } from '../lib/format'
   import type { Job } from '../lib/types'
 
   let { job, dense = false }: { job: Job; dense?: boolean } = $props()
   const rate = $derived(store.online ? store.speed[job.id] ?? 0 : 0)
+  const elapsed = $derived(job.completedAt && job.createdAt > 0 ? Math.floor((job.completedAt - job.createdAt) / 1000) : isRunning(job.status) ? job.elapsedSeconds : undefined)
   const pause = $derived(isRunning(job.status) || job.status === 'queued')
   const status = $derived(job.status === 'downloading' && !store.conns[job.id] ? 'Waiting for connection' :
     ({ probing: 'Connecting', downloading: 'Downloading', queued: 'Queued', paused: 'Paused', completed: 'Completed', failed: 'Failed' })[job.status])
@@ -39,6 +40,7 @@
     <div class="file-metrics">
       {#if job.size > 0}<span>{Math.floor(percent(job.downloaded, job.size))}% · </span>{/if}
       <span>{bytes(job.downloaded)}{job.size > 0 ? ` of ${bytes(job.size)}` : ''}</span>
+      {#if elapsed != null && elapsed >= 0}<span> · {duration(elapsed)} {job.completedAt ? 'total' : 'elapsed'}</span>{/if}
       {#if rate > 0 && job.size > job.downloaded}<span> · {eta(job.size - job.downloaded, rate)} left</span>{/if}
     </div>
     <div class="file-actions">

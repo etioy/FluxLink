@@ -49,10 +49,9 @@ func TestRoutes(t *testing.T) {
 	}
 
 	s.Links = []string{"wlan0", "tun0"}
-	s.AllowVPN = true
 	rs, _ = r.Routes("https://example.com/f")
-	if len(rs) != 2 || rs[0].Label != "Wi-Fi (wlan0)" {
-		t.Fatalf("explicit link selection with direct labels: %+v", rs)
+	if len(rs) != 1 || rs[0].Label != "Wi-Fi (wlan0)" {
+		t.Fatalf("legacy VPN selection should only route over the selected Wi-Fi: %+v", rs)
 	}
 
 	s.MultiLink, s.Links = false, nil
@@ -112,5 +111,38 @@ func TestAndroidCellularConsentAndRecoveredGeneration(t *testing.T) {
 	links.SetProvided([]links.Link{wifi})
 	if _, err = router.Routes(""); err != core.ErrNoRoute {
 		t.Fatalf("carrier-only fell back to Wi-Fi: %v", err)
+	}
+}
+
+func TestRequestedCellularRouteWhileAndroidValidationPending(t *testing.T) {
+	wifi := links.Link{ID: "wifi", Kind: links.WiFi, Handle: 1, State: "connected", Default: true}
+	cell := links.Link{ID: "cell", Kind: links.Cellular, Handle: 2, State: "available"}
+	s := core.Settings{MultiLink: true, Links: []string{"kind:wifi", "kind:cellular"}, CellularConsent: true}
+	router := New(func() core.Settings { return s })
+	defer router.Close()
+	for _, phase := range []struct {
+		state                  string
+		consent, vpn, eligible bool
+	}{
+		{"available", true, false, false}, {"requested", false, false, false},
+		{"requested", true, false, true}, {"connected", true, false, true},
+		{"policy-blocked", true, false, false}, {"requested", true, true, false},
+	} {
+		s.CellularConsent, cell.State = phase.consent, phase.state
+		nets := []links.Link{wifi, cell}
+		if phase.vpn {
+			nets = append(nets, links.Link{ID: "vpn", Kind: links.VPN, Handle: 3, State: "connected", Default: true})
+		}
+		links.SetProvided(nets)
+		routes, _ := router.Routes("")
+		found := false
+		for _, rt := range routes {
+			if rt.ID == cell.ID {
+				found = true
+			}
+		}
+		if found != phase.eligible {
+			t.Fatalf("phase %+v: cellular present = %t", phase, found)
+		}
 	}
 }

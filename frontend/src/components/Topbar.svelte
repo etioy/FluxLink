@@ -5,6 +5,12 @@
 
   const anyRunning = $derived(store.ordered.some((j) => isRunning(j.status) || j.status === 'queued'))
   const anyPaused = $derived(store.ordered.some((j) => j.status === 'paused'))
+  let searchInput: HTMLInputElement
+
+  function clearSearch() {
+    store.search = ''
+    searchInput.focus()
+  }
 
   function submit(event: SubmitEvent) {
     event.preventDefault()
@@ -19,8 +25,27 @@
 <div class="download-toolbar">
   <form class="search-box" onsubmit={submit}>
     <Icon name="search" size={17} />
-    <input bind:value={store.search} aria-label="Search downloads" placeholder="Search downloads" type="search" spellcheck="false" />
+    <input bind:this={searchInput} bind:value={store.search} aria-label="Search downloads" placeholder="Search downloads" type="search" spellcheck="false" />
+    {#if store.search}
+      <button type="button" class="search-clear" aria-label="Clear search" title="Clear search" onclick={clearSearch}>
+        <Icon name="x" size={15} />
+      </button>
+    {/if}
   </form>
   <button class="icon-btn" aria-label="Pause all" onclick={() => store.pauseAll()} disabled={!anyRunning}><Icon name="pause" size={18} /></button>
   <button class="icon-btn" aria-label="Resume all" onclick={() => store.resumeAll()} disabled={!anyPaused}><Icon name="play" size={18} /></button>
 </div>
+
+<style>
+  input::-webkit-search-cancel-button {
+    appearance: none;
+  }
+  .search-clear {
+    display: grid;
+    flex: 0 0 48px;
+    min-height: 48px;
+    margin-right: -10px;
+    place-items: center;
+    border-radius: 50%;
+  }
+</style>

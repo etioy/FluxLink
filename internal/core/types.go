@@ -1,6 +1,10 @@
 package core
 
-import "time"
+import (
+	"time"
+
+	"github.com/StrStark/advance-download-manager/internal/links"
+)
 
 // Status is the lifecycle state of a job.
 type Status string
@@ -51,11 +55,18 @@ type Job struct {
 	Connections   int               `json:"connections"`
 	Segments      []Segment         `json:"segments"`
 	Headers       map[string]string `json:"headers,omitempty"`
+	AllowHTTP     bool              `json:"allowHttp,omitempty"`
 	Position      int               `json:"position"`
 	Retries       int               `json:"retries"`
 	CreatedAt     int64             `json:"createdAt"`
 	CompletedAt   int64             `json:"completedAt,omitempty"`
 	ExportPending bool              `json:"exportPending,omitempty"`
+}
+
+// PublicView omits request credentials from RPC responses and UI events.
+func (j Job) PublicView() Job {
+	j.Headers = nil
+	return j
 }
 
 // Path returns the final destination path.
@@ -93,31 +104,90 @@ type Settings struct {
 	MultiLink       bool     `json:"multiLink"`
 	Links           []string `json:"links"`
 	CellularConsent bool     `json:"cellularConsent"`
-	AllowVPN        bool     `json:"allowVpn"`
 }
 
 // PathStat is live per-route throughput for one download.
 type PathStat struct {
-	Workers     int     `json:"workers"`
-	Established int     `json:"established"`
-	ID          string  `json:"id"`
-	Label       string  `json:"label"`
-	Kind        string  `json:"kind"`
-	Speed       float64 `json:"speed"`
-	Conns       int     `json:"conns"`
-	Bytes       int64   `json:"bytes"`
+	Generation   int64           `json:"generation,omitempty"`
+	OwnedRanges  *RangeOwnership `json:"ownedRanges,omitempty"`
+	Streams      []StreamSample  `json:"streams,omitempty"`
+	LastResponse *ResponsePeer   `json:"lastResponse,omitempty"`
+	Workers      int             `json:"workers"`
+	Established  int             `json:"established"`
+	ID           string          `json:"id"`
+	Label        string          `json:"label"`
+	Kind         string          `json:"kind"`
+	Speed        float64         `json:"speed"`
+	Conns        int             `json:"conns"`
+	Bytes        int64           `json:"bytes"`
+	Timing       PathTiming      `json:"timing"`
+}
+
+type RangeOwnership struct {
+	Ranges         int   `json:"ranges"`
+	RemainingBytes int64 `json:"remainingBytes"`
+}
+
+// ResponsePeer describes the most recent response headers on this job route.
+type ResponsePeer struct {
+	Family   string `json:"family,omitempty"`
+	Peer     string `json:"peer"`
+	Protocol string `json:"protocol"`
+	Status   int    `json:"status"`
+}
+
+// StreamSample is a cumulative sample for one in-flight HTTP request.
+type StreamSample struct {
+	ID         uint64             `json:"id"`
+	Received   int64              `json:"received"`
+	Written    int64              `json:"written"`
+	ReadCalls  int64              `json:"readCalls"`
+	ReadMS     float64            `json:"readMs"`
+	RangeBytes int64              `json:"rangeBytes,omitempty"`
+	Response   *ResponsePeer      `json:"response,omitempty"`
+	TCP        *links.SocketStats `json:"tcp,omitempty"`
+}
+
+// PathTiming contains cumulative worker timings limited to the live route.
+type PathTiming struct {
+	Reused          int64   `json:"reused,omitempty"`
+	ReadCalls       int64   `json:"readCalls,omitempty"`
+	PayloadReceived int64   `json:"payloadReceived,omitempty"`
+	PayloadWritten  int64   `json:"payloadWritten,omitempty"`
+	PermitDenied    int64   `json:"permitDenied,omitempty"`
+	PermitWaiting   int64   `json:"permitWaiting,omitempty"`
+	PermitWaitMS    float64 `json:"permitWaitMs,omitempty"`
+	AllocationMS    float64 `json:"allocationMs,omitempty"`
+	LockWaitMS      float64 `json:"lockWaitMs,omitempty"`
+	RetryDelayMS    float64 `json:"retryDelayMs,omitempty"`
+	DNSMS           float64 `json:"dnsMs,omitempty"`
+	TCPMS           float64 `json:"tcpMs,omitempty"`
+	TLSMS           float64 `json:"tlsMs,omitempty"`
+	FirstByteMS     float64 `json:"firstByteMs,omitempty"`
+	Stalls          int64   `json:"stalls,omitempty"`
+	Requests        int64   `json:"requests"`
+	Connections     int64   `json:"connections"`
+	ConnectionMS    float64 `json:"connectionMs"`
+	HeadersMS       float64 `json:"headersMs"`
+	ReadMS          float64 `json:"readMs"`
+	WriteMS         float64 `json:"writeMs"`
+	RateLimitedMS   float64 `json:"rateLimitedMs"`
+	Retries         int64   `json:"retries"`
+	Failures        int64   `json:"failures"`
+	Throttled       int64   `json:"throttled"`
 }
 
 // Progress is the light-weight, high-frequency update sent to the UI.
 type Progress struct {
-	ID         string     `json:"id"`
-	Status     Status     `json:"status"`
-	Downloaded int64      `json:"downloaded"`
-	Size       int64      `json:"size"`
-	Speed      float64    `json:"speed"` // bytes/s, smoothed
-	Segments   []Segment  `json:"segments"`
-	Conns      int        `json:"conns"` // live connections
-	Paths      []PathStat `json:"paths,omitempty"`
+	ElapsedSeconds int64      `json:"elapsedSeconds"`
+	ID             string     `json:"id"`
+	Status         Status     `json:"status"`
+	Downloaded     int64      `json:"downloaded"`
+	Size           int64      `json:"size"`
+	Speed          float64    `json:"speed"` // bytes/s, smoothed
+	Segments       []Segment  `json:"segments"`
+	Conns          int        `json:"conns"` // live connections
+	Paths          []PathStat `json:"paths,omitempty"`
 }
 
 // Emitter delivers engine events to whatever frontend is attached.
@@ -128,5 +198,15 @@ type Emitter interface {
 type nopEmitter struct{}
 
 func (nopEmitter) Emit(string, any) {}
+
+// elapsedSinceAdded includes queued and paused intervals. A negative result means unknown.
+func elapsedSinceAdded(start, end int64) int64 {
+	if start <= 0 || end < start {
+		return -1
+	}
+	return (end - start) / 1000
+}
+
+func (j Job) TotalSeconds() int64 { return elapsedSinceAdded(j.CreatedAt, j.CompletedAt) }
 
 func now() int64 { return time.Now().UnixMilli() }

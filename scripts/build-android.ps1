@@ -221,7 +221,7 @@ Invoke-Checked $gomobile @(
     '-target=android/arm64,android/arm,android/amd64'
     '-androidapi'
     '26'
-    '-ldflags=-s -w -X github.com/StrStark/advance-download-manager/internal/version.Version=1.0.0'
+    '-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384,-z,common-page-size=16384 -X github.com/StrStark/advance-download-manager/internal/version.Version=1.0.0'
     '-trimpath'
     '-o'
     $aar

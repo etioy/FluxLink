@@ -30,6 +30,9 @@
   let probe = $state<ProbeResult | null>(null)
   let probing = $state(false)
   let submitting = $state(false)
+  let pasting = $state(false)
+  let pasteError = $state('')
+  let urlInput: HTMLInputElement
   let seq = 0
 
   const valid = $derived(/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url.trim()))
@@ -49,12 +52,14 @@
   // Debounced probe whenever the URL changes.
   $effect(() => {
     const u = url.trim()
+    const my = ++seq
     probe = null
+    probing = false
     if (!valid) return
     untrack(() => {
       if (!nameTouched) filename = filenameFromURL(u)
     })
-    const my = ++seq
+    if (/^http:\/\//i.test(u)) return
     probing = true
     const t = setTimeout(async () => {
       try {
@@ -75,15 +80,40 @@
     store.addOpen = null
   }
 
+  function clearUrl() {
+    url = ''
+    pasteError = ''
+    urlInput.focus()
+  }
+
+  async function pasteUrl() {
+    const previous = url
+    pasting = true
+    pasteError = ''
+    try {
+      const text = await api.pasteUrl()
+      if (url !== previous) return
+      if (text) url = text
+      else pasteError = 'Copy a single HTTP or HTTPS link, then try again.'
+    } catch {
+      if (url === previous) pasteError = 'Could not read the clipboard. You can still paste into the URL field.'
+    } finally {
+      pasting = false
+    }
+  }
+
   async function submit() {
     if (!valid || submitting) return
+    const allowHttp = /^http:\/\//i.test(url.trim())
+    if (allowHttp && !window.confirm('Use an unencrypted HTTP connection? The link and downloaded data may be read or modified in transit.')) return
     submitting = true
     const j = await store.run(
       api.addDownload({
         url: url.trim(),
         filename: filename.trim(),
-        connections: probe && !probe.resumable ? 1 : connections,
+        connections,
         headers: headers(),
+        allowHttp,
         paused,
         size: probe?.size && probe.size > 0 ? probe.size : (init.size ?? 0),
       }),
@@ -113,10 +143,23 @@
   >
     <div>
       <label class="label" for="add-url">URL</label>
-      <div class="relative">
-        <Icon name="link" size={15} class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3" />
-        <input id="add-url" class="field pl-9 font-mono text-[12.5px]" bind:value={url} placeholder="https://example.com/file.zip" autofocus spellcheck="false" />
+      <div class="flex items-center gap-2">
+        <div class="relative min-w-0 flex-1">
+          <Icon name="link" size={15} class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3" />
+          <input id="add-url" class="field pl-9 font-mono text-[12.5px]" class:pr-12={!!url} bind:this={urlInput} bind:value={url} oninput={() => (pasteError = '')} placeholder="Paste a link" spellcheck="false" />
+          {#if url}
+            <button type="button" class="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-xl text-fg-3"
+              aria-label="Clear URL" title="Clear URL" disabled={submitting} onclick={clearUrl}>
+              <Icon name="x" size={16} />
+            </button>
+          {/if}
+        </div>
+        <button type="button" class="btn btn-ghost size-12 shrink-0 rounded-xl border border-line bg-surface-2 p-0"
+          aria-label="Paste URL" title="Paste URL" disabled={pasting || submitting} onclick={pasteUrl}>
+          <Icon name="clipboard" size={19} />
+        </button>
       </div>
+      {#if pasteError}<p class="mt-1.5 text-sm text-fg-2" role="status">{pasteError}</p>{/if}
     </div>
 
     {#if valid}
@@ -142,7 +185,7 @@
                 {#if probe.resumable}
                   <span class="flex items-center gap-1 text-ok"><Icon name="check" size={12} stroke={2.6} />Resumable</span>
                 {:else}
-                  <span class="text-warn">No resume · single connection</span>
+                  <span class="text-warn">Preview found no range support</span>
                 {/if}
                 <span class="text-line-strong">•</span>
                 <span class="truncate">{host(probe.finalUrl || url)}</span>
@@ -160,8 +203,8 @@
 
     <div>
       <div class="flex items-center justify-between">
-        <label class="label mb-0" for="add-conns">Connections</label>
-        <span class="num text-[12px] text-fg-2">{probe && !probe.resumable ? 1 : connections}</span>
+        <label class="label mb-0" for="add-conns">Connections per network</label>
+        <span class="num text-[12px] text-fg-2">{connections}</span>
       </div>
       <input
         id="add-conns"
@@ -169,9 +212,11 @@
         min="1"
         max="32"
         bind:value={connections}
-        disabled={!!probe && !probe.resumable}
         class="mt-2 w-full accent-[var(--accent)]"
       />
+      {#if store.settings.perHostLimit <= connections || store.settings.globalConnectionLimit <= connections}
+        <p class="mt-1 text-xs text-fg-3">Shared limits in Settings also apply across Wi-Fi and mobile data.</p>
+      {/if}
     </div>
 
     <Toggle bind:checked={paused} label="Add paused" hint="Queue it without starting" />
