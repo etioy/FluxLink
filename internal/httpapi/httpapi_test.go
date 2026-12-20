@@ -60,6 +60,9 @@ func TestWebViewBootstrap(t *testing.T) {
 		if res.Header.Get("Set-Cookie") != "" {
 			t.Fatalf("%s set an unexpected cookie", path)
 		}
+		if strings.HasPrefix(path, "/api/") && res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s allows storage of API responses", path)
+		}
 	}
 	check("GET", "/#token=secret", "", 200, "<title>FluxLink</title>")
 	check("GET", "/assets/app.js", "", 200, "export {}")
@@ -84,6 +87,9 @@ func TestWebViewBootstrap(t *testing.T) {
 	defer res.Body.Close()
 	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("SSE: status %d, content type %q", res.StatusCode, res.Header.Get("Content-Type"))
+	}
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("SSE responses must not be stored")
 	}
 }
 

@@ -1,12 +1,35 @@
+<script module lang="ts">
+  const pages = [
+    ['Appearance','Theme, accent colours and AMOLED','palette'],
+    ['Display preferences','Cards, speed units and startup','grid'],
+    ['Download preferences','Downloads, retries and speed limit','download'],
+    ['Network and connections','Connection limits and network mode','wifi'],
+    ['Storage and files','Download folder and storage','folder'],
+    ['Gestures and interactions','Swipe actions and interface animations','gesture'],
+    ['Advanced and diagnostics','Engine status and technical information','sliders'],
+    ['About FluxLink','Version, developer and legal information','info'],
+  ] as const
+  export type Page = '' | typeof pages[number][0] | 'Open-source licences' | 'Third-party acknowledgements'
+</script>
+
 <script lang="ts">
   import Modal from './Modal.svelte'
+  import Toggle from './Toggle.svelte'
   import Icon from './Icon.svelte'
   import { store } from '../lib/store.svelte'
   import { api } from '../lib/api'
   import { parseBytes, speed } from '../lib/format'
   import type { Settings } from '../lib/types'
 
-  let { editing = $bindable(false) }: { editing?: boolean } = $props()
+  import DisplaySettings from './DisplaySettings.svelte'
+  import CategorySettings from './CategorySettings.svelte'
+  import { display } from '../lib/display.svelte'
+  import About from './About.svelte'
+
+  let { editing = $bindable(false), page, openPage, network, exitApp }: {
+    exitApp: () => void
+    editing?: boolean; page: Page; openPage: (next:Page)=>void; network: ()=>void
+  } = $props()
   const performance = [
     { key: 'maxActive', label: 'Downloads at once', min: 1, max: 16 },
     { key: 'defaultConnections', label: 'Connections per network', min: 1, max: 32 },
@@ -15,7 +38,6 @@
     { key: 'maxRetries', label: 'Retries', min: 0, max: 20 },
   ] as const
   type Field = typeof performance[number]['key'] | 'speedLimit'
-  const themes = [{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }] as const
 
   let destination = $state(api.destination())
   let field = $state<Field>('maxActive')
@@ -70,7 +92,21 @@
 
 <svelte:window onfocus={refreshDestination} />
 
-<div class="screen-stack">
+{#key page}
+<div class="screen-stack preferences" inert={editing}>
+  {#if !page}
+    {#each pages as [title,hint,icon]}
+      <button class="clay-panel link-row" data-page={title} onclick={() => openPage(title)}>
+        <span class="status-icon"><Icon name={icon} size={17}/></span>
+        <span>{title}<small>{hint}</small></span>
+        <Icon name="chevronRight" size={16}/>
+      </button>
+    {/each}
+    <button class="btn btn-outline exit-app" onclick={exitApp}><Icon name="power" size={18}/>Exit App</button>
+    <footer>FluxLink{#if store.app?.version} · Version {store.app.version}{/if}<br/>Developed by <strong>@etioy</strong></footer>
+  {:else if page === 'Appearance' || page === 'Display preferences'}
+    <DisplaySettings appearance={page === 'Appearance'}/>
+  {:else if page === 'Storage and files'}
   <section aria-label="Storage" class="clay-panel settings-group">
     <h2 class="group-label">Storage</h2>
     <button class="settings-row" onclick={() => api.chooseDestination(false)}>
@@ -78,21 +114,27 @@
     </button>
     <button class="settings-row" onclick={() => api.chooseDestination(true)}>Use Downloads / FluxLink</button>
   </section>
+  <CategorySettings parent={destination}/>
 
-  <section aria-label="Appearance" class="clay-panel settings-group">
-    <h2 class="group-label">Appearance</h2>
-    <div class="clay-options">
-      {#each themes as theme (theme.value)}
-        <button aria-pressed={store.settings.theme === theme.value} disabled={saving || !store.loaded} onclick={() => update({ theme: theme.value })}>
-          <span>{theme.label}</span>
-        </button>
-      {/each}
-    </div>
+  {:else if page === 'Gestures and interactions'}
+  <section aria-label="Gestures" class="clay-panel settings-group">
+    <Toggle checked={display.swipe} onchange={swipe => store.setDisplay({swipe})}
+      label="Enable Swipe Actions" hint="Swipe right to pause or resume. Swipe left for more actions." />
+    <Toggle checked={display.animations} onchange={animations => store.setDisplay({animations})}
+      label="Decorative animations" hint="Respects your device’s reduced motion setting." />
   </section>
-
+  {:else if page === 'Download preferences' || page === 'Network and connections'}
+  {@const limits = page === 'Network and connections'}
+  {#if limits}
+    <button class="clay-panel link-row" onclick={network}>
+      <span class="status-icon"><Icon name="wifi" size={17}/></span>
+      <span>Network preferences<small>Network mode, mobile data and device networks</small></span>
+      <Icon name="chevronRight" size={16}/>
+    </button>
+  {/if}
   <section aria-label="Performance" class="clay-panel settings-group">
-    <h2 class="group-label">Performance</h2>
-    {#each performance as option (option.key)}
+    <h2 class="group-label">{limits ? 'Connection limits' : 'Downloads'}</h2>
+    {#each performance.filter(item => (item.key !== 'maxActive' && item.key !== 'maxRetries') === limits) as option (option.key)}
       <div class="settings-row">
         <span>{option.label}</span>
         <span class="stepper">
@@ -102,27 +144,35 @@
         </span>
       </div>
     {/each}
-    {#if !readyFor32}
+    {#if limits && !readyFor32}
       <button class="settings-row" disabled={saving || !store.loaded} onclick={allow32Connections}>
         <span>Allow up to 32 connections<small>Sets at least 16 per network and 32 per host and overall. For new downloads.</small></span>
         <Icon name="chevronRight" size={17} />
       </button>
-    {/if}
+    {:else if !limits}
     <button class="settings-row" disabled={!store.loaded} onclick={() => edit('speedLimit')}>
       <span>Global speed limit<small>Cap total download speed</small></span><span class="row-value">{store.settings.speedLimit > 0 ? speed(store.settings.speedLimit) : 'Unlimited'} <Icon name="chevronRight" size={17} /></span>
     </button>
+    {/if}
   </section>
-
-  <section aria-label="About" class="clay-panel settings-group">
-    <div class="about-compact">
-      <div>
-        <h2 class="group-label">FluxLink</h2>
-        <p class="about-tagline">Multi-network download manager · Version {store.app?.version ?? '1.0.0'}</p>
-        <p class="about-author">Developed by <strong>@etioy</strong></p>
-      </div>
-    </div>
-  </section>
+  {:else if page === 'Advanced and diagnostics'}
+    <section class="clay-panel settings-group">
+      <h2 class="group-label">Local diagnostics</h2>
+      <div class="settings-row">Engine connection <span>{store.online ? 'Connected' : store.syncFailed ? 'Unavailable' : store.loaded ? 'Reconnecting…' : 'Connecting…'}</span></div>
+      <div class="settings-row">Last synchronisation <span>{store.lastSync ? new Date(store.lastSync).toLocaleTimeString() : 'Pending'}</span></div>
+      {#if store.lastIssue}<div class="settings-row">Last issue <span>{store.lastIssue}</span></div>{/if}
+      {#if store.syncFailed}<button class="settings-row" onclick={()=>store.retrySync()}>Retry synchronisation <Icon name="refresh"/></button>{/if}
+      {#if store.app}
+        <div class="settings-row">Version <span>{store.app.version}</span></div>
+        <div class="settings-row">Platform <span>{store.app.os} · {store.app.arch}</span></div>
+      {/if}
+      <button class="settings-row" onclick={network}>View device networks <Icon name="chevronRight" size={17}/></button>
+    </section>
+  {:else}
+    <About {page} {openPage}/>
+  {/if}
 </div>
+{/key}
 
 {#if editing}
   <Modal title={selected?.label ?? 'Global speed limit'} onclose={() => (editing = false)}>
@@ -137,3 +187,12 @@
     {/snippet}
   </Modal>
 {/if}
+
+<style>
+  .preferences { overflow-wrap:anywhere }
+  .exit-app { min-height:48px; gap:8px; color:var(--mock-accent) }
+  .link-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; text-align:left; gap:10px; padding:11px 12px; font-size:14px; font-weight:600 }
+  .link-row small, footer { display:block; color:var(--text-2); font-size:13px; font-weight:400; margin-top:2px }
+  footer { text-align:center; line-height:1.65 }
+  footer strong { color:var(--mock-accent) }
+</style>

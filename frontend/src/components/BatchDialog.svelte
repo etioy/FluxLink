@@ -6,9 +6,13 @@
   import FileTile from './FileTile.svelte'
   import Toggle from './Toggle.svelte'
   import { store } from '../lib/store.svelte'
+  import { checked } from '../lib/duplicates.svelte'
+  import { suggested, subfolder, destination } from '../lib/categories'
+  import { categories } from '../lib/library'
   import { api } from '../lib/api'
   import { bytes, ext, host } from '../lib/format'
-  import { TEMPLATE_TOKENS, expandPattern, extractURLs, filenameFromURL, hasPattern, renderTemplate } from '../lib/batchutil'
+  import FileLogin from './FileLogin.svelte'
+  import { blankLogin, loginHeaders, loginOrigin, loginReady, plaintext, validDownloadURL, type FileLoginData, TEMPLATE_TOKENS, expandPattern, extractURLs, filenameFromURL, hasPattern, renderTemplate } from '../lib/batchutil'
   import type { ImportItem, ProbeResult } from '../lib/types'
   import type { IconName } from '../lib/icons'
 
@@ -21,7 +25,8 @@
     dir?: string
     size: number
     category: string
-    status: 'pending' | 'ok' | 'http' | 'error'
+    contentType?:string
+    status: 'pending' | 'ok' | 'deferred' | 'error'
     error?: string
     resumable?: boolean
   }
@@ -44,6 +49,11 @@
   let sequential = $state(false)
   let paused = $state(false)
   let submitting = $state(false)
+  let submitError = $state('')
+  let override = $state('')
+  function groupFor(item:Item, filename:string) {
+    return override || suggested(store.preferences,filename,item.contentType,item.category)
+  }
   let session = ''
   let unsub: (() => void) | null = null
 
@@ -51,10 +61,12 @@
   const pasted = $derived(tab === 'paste' ? extractURLs(pasteText) : [])
   const patternResult = $derived.by((): { urls: string[]; error?: string } => {
     if (tab !== 'pattern' || !pattern.trim()) return { urls: [] }
-    if (!/^https?:\/\//i.test(pattern.trim())) return { urls: [], error: 'Must start with http:// or https://' }
-    if (!hasPattern(pattern)) return { urls: [], error: 'Add a range like [1-50], [001-120], [a-z] or [0-100:5]' }
+    if (!/^(https?|s?ftp|ftps):\/\//i.test(pattern.trim())) return { urls: [], error: 'Use HTTP(S), FTP(S) or SFTP' }
+    if (!hasPattern(pattern.split('?')[0])) return { urls: [], error: 'Add a range like [1-50], [001-120], [a-z] or [0-100:5]' }
     try {
-      return { urls: expandPattern(pattern.trim()) }
+      const value = pattern.trim()
+      const path = value.split('?')[0]
+      return { urls: expandPattern(path).map(part => part + value.slice(path.length)).filter(validDownloadURL) }
     } catch (e) {
       return { urls: [], error: (e as Error).message }
     }
@@ -68,7 +80,7 @@
   async function pickFile() {
     const list = await store.run(api.importFile(), 'Could not import file')
     if (list) {
-      imported = list.filter((i) => /^https?:\/\//i.test(i.url))
+      imported = list.filter((i) => validDownloadURL(i.url))
       importName = imported.length ? `${imported.length} links imported` : 'No links found in that file'
     }
   }
@@ -96,6 +108,11 @@
       const fn = filenameFromURL(i.url)
       return { url: i.url, filename: fn, customName: i.filename || undefined, dir: i.dir || undefined, size: -1, category: guessCat(fn), status: 'pending' }
     })
+    logins = {}
+    for (const item of items) {
+      const origin = loginOrigin(item.url)
+      if (origin) logins[origin] ??= blankLogin()
+    }
     unchecked.clear()
     exts.clear()
     name = defaultName(list)
@@ -111,9 +128,9 @@
   function probeAll() {
     const previewable: number[] = []
     for (const [index, it] of items.entries()) {
-      const plaintext = /^http:\/\//i.test(it.url)
-      it.status = plaintext ? 'http' : 'pending'
-      if (!plaintext) previewable.push(index)
+      const deferred = plaintext(it.url) || !!loginOrigin(it.url)
+      it.status = deferred ? 'deferred' : 'pending'
+      if (!deferred) previewable.push(index)
       it.error = undefined
     }
     session = Math.random().toString(36).slice(2)
@@ -132,10 +149,15 @@
         it.size = r.size
         it.filename = r.filename || it.filename
         it.category = r.category
+        it.contentType = r.contentType
         it.resumable = r.resumable
       }
     })
-    if (previewable.length) api.probeMany(mine, previewable.map(i => items[i].url))
+    if (previewable.length) api.probeMany(mine, previewable.map(i => items[i].url)).catch(() => {
+      if (mine !== session) return
+      store.toast('error', 'Could not resolve filenames. Go back and review the links again.')
+      step = 'source'
+    })
   }
   onDestroy(() => unsub?.())
 
@@ -190,6 +212,9 @@
     return out
   })
   const chosen = $derived(visible.filter((i) => !unchecked.has(i) && items[i].status !== 'error'))
+  let logins = $state<Record<string,FileLoginData>>({})
+  const origins = $derived([...new Set(chosen.map(i => loginOrigin(items[i].url)).filter(Boolean))])
+  const ready = $derived(origins.every(origin => loginReady(origin, logins[origin])))
   const posOf = $derived(new Map(chosen.map((i, p) => [i, p])))
   const allChecked = $derived(visible.length > 0 && visible.every((i) => !unchecked.has(i)))
   const probedCount = $derived(items.filter((i) => i.status !== 'pending').length)
@@ -221,46 +246,54 @@
 
 
   async function submit() {
-    if (!chosen.length || submitting) return
-    const hasHTTP = chosen.some(i => /^http:\/\//i.test(items[i].url))
-    if (hasHTTP && !window.confirm('Some selected links use unencrypted HTTP. These links and their downloads may be read or modified in transit. Continue?')) return
+    if (!chosen.length || probedCount < items.length || !ready || submitting) return
+    const hasHTTP = chosen.some(i => plaintext(items[i].url))
+    if (hasHTTP && !window.confirm('Some selected links use unencrypted HTTP or FTP. These links and their downloads may be read or modified in transit. Continue?')) return
     submitting = true
-    const used = new Map<string, number>()
+    const manual = override
     const reqItems = chosen.map((i, pos) => {
-      let fn = finalName(i, pos)
-      const n = used.get(fn.toLowerCase()) ?? 0
-      used.set(fn.toLowerCase(), n + 1)
-      if (n > 0) {
-        const dot = fn.lastIndexOf('.')
-        fn = dot > 0 ? `${fn.slice(0, dot)} (${n})${fn.slice(dot)}` : `${fn} (${n})`
-      }
+      const fn = finalName(i, pos)
       const it = items[i]
       return {
         url: it.url,
-        allowHttp: /^http:\/\//i.test(it.url),
+        allowHttp: plaintext(it.url),
+        headers: loginHeaders(loginOrigin(it.url), logins[loginOrigin(it.url)]),
         filename: fn,
+        chosenCategory: groupFor(it,fn),
         dir: it.dir,
         size: it.size > 0 ? it.size : 0,
         connections: 0,
       }
     })
-    const b = await store.run(
-      api.createBatch({
+    submitError = ''
+    const b = await checked(reqItems, items => api.createBatch({
         name: name.trim(),
         maxParallel: Math.max(1, maxParallel),
         sequential,
         connections,
         paused,
-        items: reqItems,
-      }),
-      'Could not create batch',
-    )
-    submitting = false
+        items,
+      })).catch(error => {
+        submitError = error?.message || 'Could not create batch'
+      })
     if (b) {
+      if (manual) {
+        const snapshot = await store.run(api.getState(),'Batch added but categories could not be refreshed')
+        if (snapshot) {
+          const assigned = new Map(store.preferences.assigned)
+          for (const job of snapshot.jobs) if (job.batchId === b.id) {
+            store.jobs[job.id] ??= job
+            assigned.set(job.id,manual)
+          }
+          store.saveCategories({assigned})
+        }
+      }
       store.batchOpen = null
+      store.clearFilters()
       store.filter = { kind: 'batch', id: b.id }
       store.toast('success', `Added ${reqItems.length} downloads`, b.name)
     }
+    submitting = false
   }
 
   const tabs: { id: typeof tab; label: string; icon: IconName }[] = [
@@ -274,7 +307,7 @@
   title={step === 'source' ? 'New batch' : 'Review batch'}
   subtitle={step === 'source'
     ? 'Add many files at once. You’ll review everything before it starts.'
-    : `${items.length} links · ${probedCount < items.length ? `checking ${probedCount}/${items.length}…` : 'all checked'}${failedCount ? ` · ${failedCount} unreachable` : ''}`}
+    : `${items.length} links · ${probedCount < items.length ? `checking ${probedCount}/${items.length}…` : 'ready for review'}${failedCount ? ` · ${failedCount} unreachable` : ''}`}
   width={step === 'source' ? 'max-w-xl' : 'max-w-3xl'}
   onclose={() => (store.batchOpen = null)}
 >
@@ -297,7 +330,7 @@
       <textarea
         class="field h-48 resize-none py-2.5 font-mono text-[12px] leading-relaxed"
         bind:value={pasteText}
-        placeholder={'Paste links, or any text containing links.\n\nhttps://example.com/files/part1.zip\nhttps://example.com/files/part2.zip\nhttps://cdn.example.org/photos/img[001-040].jpg'}
+        placeholder="Paste links or text containing links"
         spellcheck="false"
       ></textarea>
       <p class="mt-2 text-[12px] text-fg-3">
@@ -351,14 +384,22 @@
     {/if}
   {:else}
     <!-- ================= REVIEW ================= -->
+    {#each origins as origin (origin)}
+      <FileLogin {origin} bind:credentials={logins[origin]} />
+    {/each}
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div>
         <label class="label" for="b-name">Batch name</label>
         <input id="b-name" class="field" bind:value={name} spellcheck="false" />
       </div>
       <div>
-        <span class="label">Public destination</span>
-        <p class="text-base">{api.destination()}</p>
+        <label class="label">Batch category
+          <select class="field" bind:value={override} disabled={submitting}>
+            <option value="">{store.preferences.automatic ? 'Automatic for each file' : 'Default · Other'}</option>
+            {#each [...categories.slice(1),...store.preferences.names] as cat}<option value={cat}>{cat}</option>{/each}
+          </select>
+        </label>
+        <p class="text-sm [overflow-wrap:anywhere]">{api.destination()}{store.preferences.subfolders ? ' / category folder' : ''}</p>
       </div>
     </div>
 
@@ -414,6 +455,10 @@
               <div class="min-w-0">
                 <div class="truncate text-[12.5px] text-fg">{on ? finalName(i, posOf.get(i) ?? 0) : it.filename}</div>
                 <div class="truncate font-mono text-[10.5px] text-fg-3">{it.url}</div>
+                {#if on}
+                  {@const cat = groupFor(it,finalName(i,posOf.get(i) ?? 0))}
+                  <div class="text-xs text-fg-2 [overflow-wrap:anywhere]">{cat}{store.preferences.subfolders ? ' · '+destination(api.destination(),subfolder(store.preferences,cat)) : ''}</div>
+                {/if}
               </div>
             </div>
             <span class="num text-right text-[12px] text-fg-2">{it.size > 0 ? bytes(it.size) : '—'}</span>
@@ -422,8 +467,8 @@
                 <Icon name="loader" size={13} class="animate-spin text-fg-3" />
               {:else if it.status === 'error'}
                 <span class="truncate text-bad" title={it.error}>{it.error?.replace('server returned ', '') ?? 'Error'}</span>
-              {:else if it.status === 'http'}
-                <span class="text-warn" title="This link requires confirmation before connecting">HTTP</span>
+              {:else if it.status === 'deferred'}
+                <span class="text-warn" title="This link requires confirmation before connecting">{it.url.split(':')[0].toUpperCase()}</span>
               {:else if it.resumable === false}
                 <span class="text-warn" title="Server does not support resuming">No resume</span>
               {:else}
@@ -486,13 +531,14 @@
         Review<Icon name="chevronRight" size={15} />
       </button>
     {:else}
-      <button class="btn btn-ghost mr-auto" onclick={() => (step = 'source')}>Back</button>
+      {#if submitError}<p role="alert" class="w-full max-h-16 overflow-auto text-sm text-bad">{submitError}</p>{/if}
+      <button class="btn btn-ghost mr-auto" disabled={submitting} onclick={() => (step = 'source')}>Back</button>
       <span class="text-[12px] text-fg-3">
         {#if chosen.length}
           <span class="num text-fg-2">{bytes(totalSize)}</span>{unknownSize ? '+' : ''} total
         {/if}
       </span>
-      <button class="btn btn-primary min-w-[150px]" disabled={!chosen.length || submitting} onclick={submit}>
+      <button class="btn btn-primary min-w-[150px]" disabled={!chosen.length || probedCount < items.length || !ready || submitting} onclick={submit}>
         <Icon name="download" size={15} />Add {chosen.length} download{chosen.length === 1 ? '' : 's'}
       </button>
     {/if}

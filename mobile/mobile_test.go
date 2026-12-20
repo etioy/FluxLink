@@ -177,6 +177,59 @@ func TestEmbeddedWebViewBootstrap(t *testing.T) {
 	check(base+"/api/ping", token, []byte("{\"kind\":\"android\"}\n"))
 }
 
+func TestPauseForExitCheckpoint(t *testing.T) {
+	if PauseForExit() {
+		t.Fatal("missing engine reported success")
+	}
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer src.Close()
+	data, dl := t.TempDir(), t.TempDir()
+	key := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	if _, err := Start(data, dl, key); err != nil {
+		t.Fatal(err)
+	}
+	defer Stop()
+	e := current()
+	for i := 0; i < 5; i++ {
+		name := string(rune('a'+i)) + ".bin"
+		if _, err := e.m.Add(core.AddRequest{URL: src.URL + "/" + name, Filename: name, Dir: dl, AllowHTTP: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for end := time.Now().Add(4 * time.Second); ActiveCount() == 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ActiveCount() == 0 || !HasQueued() {
+		t.Fatal("expected both running and queued jobs")
+	}
+	if !PauseForExit() || ActiveCount() != 0 || HasQueued() {
+		t.Fatal("pause was not confirmed")
+	}
+	// Read the checkpoint before Stop can flush another snapshot.
+	saved, err := e.state.Load()
+	if err != nil || len(saved.Jobs) != 5 {
+		t.Fatalf("incomplete save: %v", err)
+	}
+	for _, job := range saved.Jobs {
+		if job.Status != core.StatusPaused {
+			t.Fatalf("unexpected saved status %s", job.Status)
+		}
+	}
+	saved.Jobs[0].Downloaded++
+	if exitCheckpointMatches(e.m.Snapshot(), saved) {
+		t.Fatal("accepted stale checkpoint")
+	}
+	Stop()
+	if _, err = Start(data, dl, key); err != nil {
+		t.Fatal(err)
+	}
+	if len(current().m.Snapshot().Jobs) != 5 || ActiveCount() != 0 || HasQueued() {
+		t.Fatal("restart lost pause state")
+	}
+}
+
 func TestEncryptedStateKeyInitialization(t *testing.T) {
 	data, dl := t.TempDir(), t.TempDir()
 	raw := bytes.Repeat([]byte{0x42}, 32)

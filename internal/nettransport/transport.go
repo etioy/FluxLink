@@ -8,6 +8,7 @@ import (
 	"net/http/httptrace"
 	"time"
 
+	"github.com/StrStark/advance-download-manager/internal/fileproto"
 	"github.com/StrStark/advance-download-manager/internal/links"
 )
 
@@ -16,7 +17,7 @@ import (
 // proxy.
 func NewDirect(link *links.Link) *http.Transport {
 	dialer := newDialer(link)
-	return &http.Transport{
+	t := &http.Transport{
 		DialContext:           dialContext(link, dialer),
 		Proxy:                 nil,
 		ForceAttemptHTTP2:     false, // Segmented downloads use separate TCP connections.
@@ -26,6 +27,11 @@ func NewDirect(link *links.Link) *http.Transport {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	adapter := fileproto.Transport{Dial: t.DialContext}
+	for _, scheme := range []string{"ftp", "ftps", "sftp"} {
+		t.RegisterProtocol(scheme, adapter)
+	}
+	return t
 }
 
 func dialContext(link *links.Link, dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {

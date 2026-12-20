@@ -109,7 +109,7 @@ func (m *Manager) ComparePaths(ctx context.Context, req PathComparisonRequest, h
 	}
 	var hosts [2]string
 	for i, raw := range sources {
-		if len(raw) > 4096 || validateDownloadURL(raw, nil, false) != nil {
+		if !strings.HasPrefix(strings.ToLower(raw), "https://") || len(raw) > 4096 || validateDownloadURL(raw, nil, false) != nil {
 			return report, errors.New("enter valid HTTPS file URLs without embedded credentials")
 		}
 		u, _ := url.Parse(raw)

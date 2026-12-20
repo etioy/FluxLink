@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,6 +69,7 @@ func SetDNSResolver(resolver DNSResolver) {
 
 type engine struct {
 	m      *core.Manager
+	state  *core.Store
 	svc    *service.Service
 	hub    *httpapi.Hub
 	srv    *http.Server
@@ -118,6 +120,7 @@ func Start(dataDir, downloadDir, stateKey string) (string, error) {
 		}
 		store = core.NewEncryptedStore(filepath.Join(dataDir, "state.json"), key)
 	}
+	e.state = store
 	e.m = core.NewManager(store, events{e})
 	if runtime.GOOS == "android" {
 		e.m.SetPrivateDownloadRoot(downloadDir)
@@ -260,6 +263,60 @@ func PauseAll() {
 	}
 }
 
+// PauseForExit is called off the UI thread. Leave the manager alive and
+// confirm its own periodic checkpoint after the last worker has stopped.
+func PauseForExit() bool {
+	e := current()
+	if e == nil || e.state == nil {
+		return false
+	}
+	PauseAll()
+	deadline := time.Now().Add(8 * time.Second)
+	for e == current() && time.Now().Before(deadline) {
+		if e.m.ActiveCount() != 0 {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if e.m.HasQueued() {
+			return false
+		}
+		saved, err := e.state.Load()
+		if err != nil {
+			return false
+		}
+		if exitCheckpointMatches(e.m.Snapshot(), saved) {
+			return true
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return false
+}
+
+func exitCheckpointMatches(live, saved core.State) bool {
+	paused := make(map[string]core.Job)
+	for _, j := range saved.Jobs {
+		if j.Status.IsActive() || j.Status == core.StatusQueued {
+			return false
+		}
+		if j.Status == core.StatusPaused {
+			paused[j.ID] = j
+		}
+	}
+	for _, j := range live.Jobs {
+		if j.Status.IsActive() || j.Status == core.StatusQueued {
+			return false
+		}
+		if j.Status == core.StatusPaused {
+			old, ok := paused[j.ID]
+			if !ok || old.Downloaded != j.Downloaded || old.Filename != j.Filename ||
+				old.URL != j.URL || !slices.Equal(old.Segments, j.Segments) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ResumeAll resumes every paused download.
 func ResumeAll() {
 	if e := current(); e != nil {
@@ -287,6 +344,33 @@ func HasQueued() bool {
 		return e.m.HasQueued()
 	}
 	return false
+}
+
+// TransferCounters exposes only aggregate traffic, never filenames or URLs.
+func TransferCounters() string {
+	if e := current(); e != nil {
+		data, _ := json.Marshal(e.m.TransferCounters())
+		return string(data)
+	}
+	return ""
+}
+
+// DestinationProof binds a completed export to the user's destination check.
+func DestinationProof(id string) string {
+	if e := current(); e != nil {
+		if j, ok := e.m.Job(id); ok && j.Status == core.StatusCompleted {
+			return j.DestinationProof
+		}
+	}
+	return ""
+}
+
+// RenameCompleted is native-only. Android has verified the exported file.
+func RenameCompleted(id, previous, name string) error {
+	if e := current(); e != nil {
+		return e.m.RenameCompleted(id, previous, name)
+	}
+	return errors.New("engine unavailable")
 }
 
 // CompletedPath returns the file path of a finished download, or "".

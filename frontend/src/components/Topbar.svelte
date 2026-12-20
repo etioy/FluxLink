@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { reducedMotion } from '../lib/display.svelte'
+  import { fly } from 'svelte/transition'
   import Icon from './Icon.svelte'
   import { store, isRunning } from '../lib/store.svelte'
   import { extractURLs } from '../lib/batchutil'
@@ -22,10 +24,10 @@
   }
 </script>
 
-<div class="download-toolbar">
+<div class="download-toolbar" in:fly={{y:5, duration: reducedMotion() ? 0 : 180}}>
   <form class="search-box" onsubmit={submit}>
     <Icon name="search" size={17} />
-    <input bind:this={searchInput} bind:value={store.search} aria-label="Search downloads" placeholder="Search downloads" type="search" spellcheck="false" />
+    <input bind:this={searchInput} bind:value={store.search} aria-label="Search downloads" placeholder="Find by name" type="search" spellcheck="false" />
     {#if store.search}
       <button type="button" class="search-clear" aria-label="Clear search" title="Clear search" onclick={clearSearch}>
         <Icon name="x" size={15} />

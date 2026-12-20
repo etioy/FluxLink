@@ -126,6 +126,7 @@ export interface ProbeResult {
 }
 
 export interface AddRequest {
+  destinationProof?: string
   allowHttp?: boolean
   url: string
   filename?: string

@@ -1,3 +1,4 @@
+import { display } from './display.svelte'
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB']
 
 export function bytes(n: number, digits = 1): string {
@@ -13,8 +14,10 @@ export function bytes(n: number, digits = 1): string {
 }
 
 export function speed(bps: number): string {
-  if (!bps || bps < 1) return '0 B/s'
-  return `${bytes(bps)}/s`
+  const unit = display.unit
+  if (!Number.isFinite(bps) || bps <= 0) return '0 ' + unit
+  const rate = bps / (unit === 'Mbps' ? 125000 : unit === 'MiB/s' ? 1048576 : 1000000)
+  return (rate < .01 ? '<0.01' : rate.toFixed(rate < 1 ? 2 : 1)) + ' ' + unit
 }
 
 export function eta(remaining: number, bps: number): string {

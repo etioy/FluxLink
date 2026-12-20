@@ -1,5 +1,10 @@
-// Lucide icon bodies (24×24, stroke-based). https://lucide.dev — ISC license.
+// Lucide icon bodies (24×24, stroke-based). ISC and Feather MIT notices in ../notices/Lucide.txt.
 export const icons = {
+  power: '<path d="M12 2v10M6 5a9 9 0 1 0 12 0"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c3 0-1-5 3-5h2a5 5 0 0 0 5-5c0-4-5-8-10-8Z"/><path d="M7 11h.1M10 7.5h.1M15 8h.1M18 11h.1"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+  gesture: '<path d="M7 13V5a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-12 5l-4-6c-1-2 1-3 2-2l2 2"/>',
+  edit: '<path d="M4 16 17 3l4 4-13 13-5 1zM14 6l4 4"/>',
   download:
     '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
   arrowDown: '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',

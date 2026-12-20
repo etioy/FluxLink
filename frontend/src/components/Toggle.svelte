@@ -15,7 +15,7 @@
       class="h-5 w-9 rounded-full bg-surface-3 ring-1 ring-line transition-colors duration-150 peer-checked:bg-accent peer-checked:ring-accent peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
     ></span>
     <span
-      class="absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow transition-transform duration-150 peer-checked:translate-x-4"
+      class="toggle-knob absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow transition-transform duration-150 peer-checked:translate-x-4"
     ></span>
   </span>
 </label>

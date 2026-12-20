@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { reducedMotion } from '../lib/display.svelte'
+  const motion = reducedMotion() ? 0 : 160
   import { untrack } from 'svelte'
   import { slide } from 'svelte/transition'
   import Modal from './Modal.svelte'
@@ -6,9 +8,13 @@
   import FileTile from './FileTile.svelte'
   import Toggle from './Toggle.svelte'
   import { store } from '../lib/store.svelte'
+  import { checked } from '../lib/duplicates.svelte'
+  import { suggested, subfolder, destination } from '../lib/categories'
+  import { categories } from '../lib/library'
   import { api } from '../lib/api'
   import { bytes, host } from '../lib/format'
-  import { filenameFromURL } from '../lib/batchutil'
+  import FileLogin from './FileLogin.svelte'
+  import { filenameFromURL, validDownloadURL, plaintext, loginOrigin, loginHeaders, loginReady, blankLogin } from '../lib/batchutil'
   import type { ProbeResult } from '../lib/types'
 
   type Initial = { url?: string; filename?: string; size?: number; headers?: Record<string, string> }
@@ -28,16 +34,33 @@
   let extra = $state('')
 
   let probe = $state<ProbeResult | null>(null)
+  let override = $state('')
+  const suggestion = $derived(suggested(store.preferences,filename.trim() || filenameFromURL(url),probe?.contentType,probe?.category))
+  const folder = $derived(subfolder(store.preferences,override || suggestion))
   let probing = $state(false)
   let submitting = $state(false)
+  let submitError = $state('')
   let pasting = $state(false)
   let pasteError = $state('')
   let urlInput: HTMLInputElement
   let seq = 0
 
-  const valid = $derived(/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url.trim()))
+  const valid = $derived(validDownloadURL(url.trim()))
+  const origin = $derived(loginOrigin(url.trim()))
+  let login = $state(blankLogin())
+  const authority = $derived(valid ? new URL(url.trim()).protocol + '//' + new URL(url.trim()).host : '')
+  let previousAuthority = untrack(() => authority)
+  $effect(() => {
+    if (authority !== previousAuthority) {
+      previousAuthority = authority
+      login = blankLogin()
+      referer = cookie = userAgent = extra = ''
+    }
+  })
 
   function headers(): Record<string, string> {
+    if (origin) return loginHeaders(origin, login)
+    if (/^ftp:/i.test(url.trim())) return {}
     const h: Record<string, string> = {}
     if (referer.trim()) h['Referer'] = referer.trim()
     if (cookie.trim()) h['Cookie'] = cookie.trim()
@@ -59,11 +82,14 @@
     untrack(() => {
       if (!nameTouched) filename = filenameFromURL(u)
     })
-    if (/^http:\/\//i.test(u)) return
+    if (plaintext(u) || origin) return
+    // Never send partially typed authentication headers in an automatic preview.
+    if (referer || cookie || extra || userAgent) return
+    const opts = {}
     probing = true
     const t = setTimeout(async () => {
       try {
-        const r = await api.probe(u, headers())
+        const r = await api.probe(u, opts)
         if (my !== seq) return
         probe = r
         if (!nameTouched && r.filename) filename = r.filename
@@ -94,7 +120,7 @@
       const text = await api.pasteUrl()
       if (url !== previous) return
       if (text) url = text
-      else pasteError = 'Copy a single HTTP or HTTPS link, then try again.'
+      else pasteError = 'Copy a single supported file link, then try again.'
     } catch {
       if (url === previous) pasteError = 'Could not read the clipboard. You can still paste into the URL field.'
     } finally {
@@ -103,28 +129,30 @@
   }
 
   async function submit() {
-    if (!valid || submitting) return
-    const allowHttp = /^http:\/\//i.test(url.trim())
-    if (allowHttp && !window.confirm('Use an unencrypted HTTP connection? The link and downloaded data may be read or modified in transit.')) return
+    if (!valid || probing || submitting || !loginReady(origin, login)) return
+    const allowHttp = plaintext(url.trim())
+    if (allowHttp && !window.confirm('Use an unencrypted HTTP or FTP connection? The link and downloaded data may be read or modified in transit.')) return
     submitting = true
-    const j = await store.run(
-      api.addDownload({
+    const manual = override
+    submitError = ''
+    const j = await checked([{
         url: url.trim(),
         filename: filename.trim(),
+        chosenCategory: manual || suggestion,
         connections,
         headers: headers(),
         allowHttp,
         paused,
         size: probe?.size && probe.size > 0 ? probe.size : (init.size ?? 0),
-      }),
-      'Could not add download',
-    )
+      }], ([item]) => api.addDownload(item)).catch(error => {
+        submitError = error?.message || 'Could not add download'
+      })
     submitting = false
     if (j) {
       store.jobs[j.id] ??= j
-      store.search = ''
+      if (manual) store.saveCategories({assigned:new Map(store.preferences.assigned).set(j.id,manual)})
+      store.clearFilters()
       close()
-      store.filter = { kind: 'all' }
     }
   }
 </script>
@@ -162,8 +190,10 @@
       {#if pasteError}<p class="mt-1.5 text-sm text-fg-2" role="status">{pasteError}</p>{/if}
     </div>
 
+    {#if url.trim() && !valid}<p role="status">Use an HTTP(S), FTP(S) or SFTP file URL without embedded credentials.</p>{/if}
+    {#if origin}<FileLogin {origin} bind:credentials={login} />{/if}
     {#if valid}
-      <div class="rounded-xl border border-line bg-surface-2 p-3" transition:slide={{ duration: 160 }}>
+      <div class="rounded-xl border border-line bg-surface-2 p-3" transition:slide={{ duration: motion }}>
         <div class="flex items-center gap-3">
           <FileTile category={probe?.category ?? 'other'} size={40} />
           <div class="min-w-0 flex-1">
@@ -196,10 +226,13 @@
       </div>
     {/if}
 
-    <div>
-      <span class="label">Public destination</span>
-      <p class="text-base">{api.destination()}</p>
-    </div>
+    <label class="label">Category
+      <select class="field" bind:value={override} disabled={submitting}>
+        <option value="">{store.preferences.automatic ? 'Automatic' : 'Default'} · {suggestion}</option>
+        {#each [...categories.slice(1),...store.preferences.names] as name}<option value={name}>{name}</option>{/each}
+      </select>
+    </label>
+    <p class="text-sm text-fg-2 [overflow-wrap:anywhere]">Save to · {destination(api.destination(),folder)}</p>
 
     <div>
       <div class="flex items-center justify-between">
@@ -221,13 +254,14 @@
 
     <Toggle bind:checked={paused} label="Add paused" hint="Queue it without starting" />
 
-    <div class="border-t border-line pt-3">
-      <button type="button" class="flex items-center gap-1.5 text-[12.5px] font-medium text-fg-2 hover:text-fg" onclick={() => (advanced = !advanced)}>
+    {#if !origin && !/^ftp:/i.test(url.trim())}
+    <div class="border-t border-line">
+      <button type="button" class="flex min-h-12 items-center gap-1.5 text-left text-[13px] font-medium text-fg-2 hover:text-fg" aria-expanded={advanced} onclick={() => (advanced = !advanced)}>
         <Icon name="chevronRight" size={14} class="transition-transform duration-150 {advanced ? 'rotate-90' : ''}" />
         Advanced: headers, cookies, user agent
       </button>
       {#if advanced}
-        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2" transition:slide={{ duration: 160 }}>
+        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2" transition:slide={{ duration: motion }}>
           <div>
             <label class="label" for="add-ref">Referer</label>
             <input id="add-ref" class="field" bind:value={referer} placeholder="https://…" spellcheck="false" />
@@ -253,13 +287,15 @@
         </div>
       {/if}
     </div>
+    {/if}
     <button type="submit" class="hidden" aria-hidden="true" tabindex="-1"></button>
   </form>
 
   {#snippet footer()}
+    {#if submitError}<p role="alert" class="w-full max-h-16 overflow-auto text-sm text-bad">{submitError}</p>{/if}
     <button class="btn btn-ghost" onclick={close}>Cancel</button>
-    <button class="btn btn-primary min-w-[120px]" disabled={!valid || submitting || !!probe?.error} onclick={submit}>
-      <Icon name="download" size={15} />{paused ? 'Add paused' : 'Download'}
+    <button class="btn btn-primary min-w-[120px]" disabled={!valid || probing || !loginReady(origin, login) || submitting || !!probe?.error} onclick={submit}>
+      <Icon name="download" size={15} />{submitting ? 'Checking…' : paused ? 'Add paused' : 'Download'}
     </button>
   {/snippet}
 </Modal>

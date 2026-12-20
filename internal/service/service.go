@@ -81,8 +81,8 @@ func (s *Service) Probe(rawURL string, headers map[string]string) core.ProbeResu
 	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()
 	rawURL = strings.TrimSpace(rawURL)
-	if strings.HasPrefix(strings.ToLower(rawURL), "http://") {
-		return core.ProbeResult{URL: rawURL, Size: -1, Error: "HTTP downloads cannot be previewed before confirmation"}
+	if strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "ftp://") {
+		return core.ProbeResult{URL: rawURL, Size: -1, Error: "Unencrypted downloads cannot be previewed before confirmation"}
 	}
 	route := core.Route{Client: s.M.Client()}
 	if rs, err := s.router.Routes(rawURL); err == nil && len(rs) > 0 {
@@ -92,7 +92,7 @@ func (s *Service) Probe(rawURL string, headers map[string]string) core.ProbeResu
 	}
 	r, err := s.M.ProbeOnRoute(ctx, route, rawURL, headers)
 	if err != nil {
-		r.Error = err.Error()
+		r.Error = core.TransferError(err)
 	}
 	return r
 }
@@ -132,6 +132,10 @@ func (s *Service) ParseImport(name, content string) ([]batch.Item, error) {
 }
 
 func (s *Service) DiskFree(dir string) (uint64, error) { return diskspace.Free(dir) }
+
+func (s *Service) EditPaused(req core.EditRequest) (core.EditResult, error) {
+	return s.M.EditPaused(s.ctx, req)
+}
 
 func (s *Service) AddDownload(req core.AddRequest) (core.Job, error) {
 	job, err := s.M.Add(req)

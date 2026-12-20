@@ -580,6 +580,9 @@ func (r *runner) fetchRangeURL(f *os.File, job *Job, seg *Segment, rt *routeStat
 		return err
 	}
 	defer resp.Body.Close()
+	if err := checkLanding(job.URL, resp); err != nil {
+		return err
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		// Servers may treat a range covering the entire file as an ordinary
@@ -700,6 +703,7 @@ func (r *runner) copyInto(f io.WriterAt, body io.Reader, seg *Segment, rt *route
 			r.mu.Unlock()
 			r.downloaded.Add(allowed)
 			rt.bytes.Add(allowed)
+			r.m.transfers.record(rt.Kind, allowed)
 			if diagnostics {
 				rt.timeStats.written.Add(allowed)
 				last.written.Add(allowed)
@@ -814,6 +818,9 @@ func (r *runner) streamOnce(f *os.File, job *Job, rt *routeState) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if err := checkLanding(job.URL, resp); err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return &httpError{code: resp.StatusCode, status: resp.Status, retryAfter: resp.Header.Get("Retry-After")}
 	}
@@ -929,7 +936,7 @@ type httpError struct {
 	retryAfter string
 }
 
-func (e *httpError) Error() string { return "server returned " + e.status }
+func (e *httpError) Error() string { return statusError(e.code) }
 
 func retryable(err error) bool {
 	var he *httpError

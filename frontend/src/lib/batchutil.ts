@@ -66,24 +66,57 @@ export function expandPattern(p: string): string[] {
   }
 }
 
+export type FileLoginData = {user: string; password: string; pin: string}
+export const blankLogin = (): FileLoginData => ({ user: '', password: '', pin: '' })
+export const plaintext = (url: string) => /^(?:http|ftp):\/\//i.test(url)
+export function loginOrigin(value: string) {
+  if (!/^(?:sftp|ftps):\/\//i.test(value) || !validDownloadURL(value)) return ''
+  const u = new URL(value)
+  return u.protocol + '//' + u.host
+}
+export function loginReady(origin: string, login: FileLoginData) {
+  if (!origin) return true
+  if (!login) return false
+  if (origin.startsWith('sftp:') && (!login.user || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(login.pin.trim()))) return false
+  return !!login.user === !!login.password
+}
+export function loginHeaders(origin: string, login: FileLoginData): Record<string,string> {
+  if (!origin || !login.user) return {}
+  const out: Record<string,string> = { FileUser: login.user, FilePassword: login.password }
+  if (origin.startsWith('sftp:')) out.HostKey = login.pin.trim()
+  return out
+}
+
+export function validDownloadURL(value: string): boolean {
+  if (!/^(?:https?|s?ftp|ftps):\/\/[^/\\?#]/i.test(value) || /[\s\\\x00-\x1f]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    if (url.protocol.includes('ftp') && (!url.pathname || url.pathname.endsWith('/') || url.search || url.hash || /%0[ad]|%00/i.test(url.pathname))) return false
+    return !!url.hostname && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
 export function extractURLs(text: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (let m of text.match(/https?:\/\/[^\s<>"'`]+/g) ?? []) {
-    m = m.replace(/[.,;:!?)}'"]+$/, '')
-    while (m.endsWith(']') && (m.match(/]/g)?.length ?? 0) > (m.match(/\[/g)?.length ?? 0)) {
+  for (let m of text.match(/(?:https?|s?ftp|ftps):\/\/[^\s<>"'`]+/gi) ?? []) {
+    if (!m.includes("?")) m = m.replace(/[.,;:!?)}'"]+$/, '')
+    while (!m.includes('?') && m.endsWith(']') && (m.match(/]/g)?.length ?? 0) > (m.match(/\[/g)?.length ?? 0)) {
       m = m.slice(0, -1).replace(/[.,;:!?)}'"]+$/, '')
     }
     let list = [m]
-    if (hasPattern(m)) {
+    const path = m.split('?')[0]
+    if (hasPattern(path)) {
       try {
-        list = expandPattern(m)
+        list = expandPattern(path).map(part => part + m.slice(path.length))
       } catch {
         /* keep literal */
       }
     }
     for (const u of list) {
-      if (!seen.has(u) && out.length < MAX_ITEMS) {
+      if (!seen.has(u) && out.length < MAX_ITEMS && validDownloadURL(u)) {
         seen.add(u)
         out.push(u)
       }

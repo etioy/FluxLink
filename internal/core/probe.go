@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/StrStark/advance-download-manager/internal/fileproto"
 )
 
 // ProbeResult describes what the server told us about a resource.
@@ -30,17 +32,28 @@ type ProbeResult struct {
 // Probe discovers size, range support and filename. It tries HEAD first and
 // falls back to a one-byte ranged GET, which also confirms range support.
 func Probe(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (ProbeResult, error) {
+	rawURL = directLink(rawURL)
 	res := ProbeResult{URL: rawURL, Size: -1}
 	if err := validateDownloadURL(rawURL, headers, true); err != nil {
 		return res, err
 	}
 
 	resp, err := doProbe(ctx, client, http.MethodHead, rawURL, headers, false)
+	target, _ := url.Parse(rawURL)
+	if fileproto.Supported(target.Scheme) {
+		if err != nil {
+			return res, err
+		}
+		defer resp.Body.Close()
+		fill(&res, resp)
+		res.Resumable = resp.Header.Get("Accept-Ranges") == "bytes"
+		return finish(res), nil
+	}
 	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength > 0 {
 		fill(&res, resp)
 		res.Resumable = strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes")
 		resp.Body.Close()
-		if res.Resumable {
+		if res.Resumable && checkLanding(rawURL, resp) == nil {
 			return finish(res), nil
 		}
 	} else if resp != nil {
@@ -53,6 +66,9 @@ func Probe(ctx context.Context, client *http.Client, rawURL string, headers map[
 		return res, err
 	}
 	defer resp.Body.Close()
+	if err := checkLanding(rawURL, resp); err != nil {
+		return res, err
+	}
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
 		contentRange := resp.Header.Get("Content-Range")
@@ -74,7 +90,7 @@ func Probe(ctx context.Context, client *http.Client, rawURL string, headers map[
 			res.Size = -1
 		}
 	default:
-		return res, fmt.Errorf("server returned %s", resp.Status)
+		return res, fmt.Errorf("%s", statusError(resp.StatusCode))
 	}
 	return finish(res), nil
 }
@@ -96,6 +112,10 @@ func applyHeaders(req *http.Request, headers map[string]string) {
 }
 
 func applyHeadersForURL(req *http.Request, headers map[string]string, base string) {
+	if fileproto.Supported(req.URL.Scheme) {
+		fileproto.WithCredentials(req, headers)
+		return
+	}
 	baseURL, err := url.Parse(base)
 	same := err == nil && sameOrigin(baseURL, req.URL)
 	for k, v := range headers {

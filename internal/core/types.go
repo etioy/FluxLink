@@ -35,37 +35,41 @@ func (s Segment) Remaining() int64 { return s.End - s.Start + 1 - s.Done }
 
 // Job is a single file download. Jobs that belong to a batch carry BatchID.
 type Job struct {
-	ID            string            `json:"id"`
-	BatchID       string            `json:"batchId,omitempty"`
-	URL           string            `json:"url"`
-	FinalURL      string            `json:"finalUrl,omitempty"`
-	Filename      string            `json:"filename"`
-	Dir           string            `json:"dir"`
-	Category      string            `json:"category"`
-	Size          int64             `json:"size"` // -1 when unknown
-	Downloaded    int64             `json:"downloaded"`
-	Status        Status            `json:"status"`
-	Error         string            `json:"error,omitempty"`
-	Resumable     bool              `json:"resumable"`
-	SingleConn    bool              `json:"singleConn,omitempty"` // server lies about ranges
-	Probed        bool              `json:"probed"`
-	ETag          string            `json:"etag,omitempty"`
-	LastModified  string            `json:"lastModified,omitempty"`
-	ContentType   string            `json:"contentType,omitempty"`
-	Connections   int               `json:"connections"`
-	Segments      []Segment         `json:"segments"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	AllowHTTP     bool              `json:"allowHttp,omitempty"`
-	Position      int               `json:"position"`
-	Retries       int               `json:"retries"`
-	CreatedAt     int64             `json:"createdAt"`
-	CompletedAt   int64             `json:"completedAt,omitempty"`
-	ExportPending bool              `json:"exportPending,omitempty"`
+	ID               string            `json:"id"`
+	BatchID          string            `json:"batchId,omitempty"`
+	URL              string            `json:"url"`
+	FinalURL         string            `json:"finalUrl,omitempty"`
+	Filename         string            `json:"filename"`
+	Dir              string            `json:"dir"`
+	Category         string            `json:"category"`
+	Size             int64             `json:"size"` // -1 when unknown
+	Downloaded       int64             `json:"downloaded"`
+	Status           Status            `json:"status"`
+	Error            string            `json:"error,omitempty"`
+	Resumable        bool              `json:"resumable"`
+	SingleConn       bool              `json:"singleConn,omitempty"` // server lies about ranges
+	Probed           bool              `json:"probed"`
+	ETag             string            `json:"etag,omitempty"`
+	LastModified     string            `json:"lastModified,omitempty"`
+	ContentType      string            `json:"contentType,omitempty"`
+	Connections      int               `json:"connections"`
+	Segments         []Segment         `json:"segments"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	AllowHTTP        bool              `json:"allowHttp,omitempty"`
+	Position         int               `json:"position"`
+	Retries          int               `json:"retries"`
+	CreatedAt        int64             `json:"createdAt"`
+	CompletedAt      int64             `json:"completedAt,omitempty"`
+	PartialBase      string            `json:"partialBase,omitempty"`
+	DestinationProof string            `json:"destinationProof,omitempty"`
+	ExportPending    bool              `json:"exportPending,omitempty"`
 }
 
 // PublicView omits request credentials from RPC responses and UI events.
 func (j Job) PublicView() Job {
 	j.Headers = nil
+	j.DestinationProof = ""
+	j.PartialBase = ""
 	return j
 }
 
@@ -73,7 +77,13 @@ func (j Job) PublicView() Job {
 func (j *Job) Path() string { return joinPath(j.Dir, j.Filename) }
 
 // PartPath returns the in-progress path.
-func (j *Job) PartPath() string { return j.Path() + ".part" }
+func (j *Job) partBase() string {
+	if j.PartialBase != "" {
+		return j.PartialBase
+	}
+	return j.Filename
+}
+func (j *Job) PartPath() string { return joinPath(j.Dir, j.partBase()+".part") }
 
 // Batch groups jobs that are managed as one unit.
 type Batch struct {

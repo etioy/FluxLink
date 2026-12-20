@@ -12,6 +12,7 @@ set -euo pipefail
 
 variant="${1:-debug}"
 version="${VERSION:-1.0.0}"
+[[ "$version" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]] || { echo "Invalid Android version" >&2; exit 1; }
 IFS=. read -r vmaj vmin vpat <<<"${version%%-*}"
 version_code=$(( ${vmaj:-0} * 10000 + ${vmin:-0} * 100 + ${vpat:-0} ))
 (( version_code > 0 )) || version_code=1
@@ -35,16 +36,7 @@ mkdir -p "$root/android/app/libs"
 
 echo "==> APK ($variant)"
 cd "$root/android"
-if [[ ! -x ./gradlew ]]; then
-  # First build: create the Gradle wrapper with a throwaway Gradle download.
-  ver="$(sed -n 's/.*gradle-\([0-9.]*\)-bin.zip/\1/p' gradle/wrapper/gradle-wrapper.properties)"
-  tmp="$(mktemp -d)"
-  curl -fL --retry 3 -o "$tmp/gradle.zip" "https://services.gradle.org/distributions/gradle-$ver-bin.zip"
-  python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/gradle.zip" "$tmp"
-  chmod +x "$tmp/gradle-$ver/bin/gradle"
-  "$tmp/gradle-$ver/bin/gradle" wrapper --gradle-version "$ver" --no-daemon
-  rm -rf "$tmp"
-fi
+[[ -x ./gradlew && -f gradle/wrapper/gradle-wrapper.jar ]] || { echo "Tracked Gradle wrapper required" >&2; exit 1; }
 echo "sdk.dir=$ANDROID_HOME" > local.properties
 task="assemble${variant^}"
 ./gradlew "$task" --no-daemon -PfluxlinkVersionName="$version" -PfluxlinkVersionCode="$version_code"

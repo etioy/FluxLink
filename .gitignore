@@ -17,6 +17,17 @@ mobile/dist/*
 /data/
 /downloads/
 
+# Keep local credentials and signing material out of Git at any project depth.
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+keystore.properties
+local.properties
+.env
+.env.local
+
 # Editor / tool state
 .claude/
 .impeccable/

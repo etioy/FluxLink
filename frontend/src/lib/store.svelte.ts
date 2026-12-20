@@ -1,4 +1,7 @@
+import { arrange, readOrder, type Order } from './library'
+import { categoryIndex, categoryLimit, loadCategories, preferenceKey, type Preferences } from './categories'
 import { SvelteSet } from 'svelte/reactivity'
+import { display, type Display } from './display.svelte'
 import { api } from './api'
 import type { AppInfo, Batch, CellularObservation, Job, LinkKind, NetLink, PathStat, Progress, Settings, Status } from './types'
 
@@ -15,7 +18,7 @@ export interface Toast {
   kind: 'info' | 'success' | 'error'
   title: string
   body?: string
-  action?: { label: string; run: () => void }
+  action?: { label: string; run: () => void; key?: string }
 }
 
 export interface BatchStats {
@@ -33,7 +36,7 @@ export interface BatchStats {
 
 export type StatusCounts = { all: number; active: number; queued: number; paused: number; completed: number; failed: number }
 
-const HISTORY = 90
+export type Sample = { time:number; combined:number; wifi:number; cellular:number }
 
 class AppStore {
   jobs = $state<Record<string, Job>>({})
@@ -62,13 +65,116 @@ class AppStore {
   paths = $state<Record<string, PathStat[]>>({})
   speed = $state<Record<string, number>>({})
   conns = $state<Record<string, number>>({})
-  history = $state<number[]>([])
+  history = $state.raw<Sample[]>([])
+  resetStats = $state(false)
+
+  private sample() {
+    const time = Math.floor(performance.now()/1000)
+    const combined = this.totalSpeed
+    const last = this.history.at(-1)
+    if (!combined && !last?.combined) return
+    const point = {time, combined, wifi:this.bandStats.wifi?.speed ?? 0, cellular:this.bandStats.cellular?.speed ?? 0}
+    // Coalesce events within each second, keeping the peak and its corresponding paths.
+    if (last?.time === time && combined && last.combined >= combined) return
+    this.history = [...this.history.filter(p=>p.time >= time-60 && p.time !== time),point]
+  }
   loaded = $state(false)
-  online = $state(true)
+  online = $state(false)
+  syncFailed = $state(false)
+  lastIssue = $state('')
+  lastSync = $state<number>()
+  private failureTimer?: ReturnType<typeof setTimeout>
+  private initFailed = false
+
+  initializationFailed() {
+    this.initFailed = true
+    this.lastIssue = 'Local interface initialisation failed'
+    this.waitForRecovery()
+  }
+
+  private waitForRecovery() {
+    if (this.failureTimer || this.syncFailed) return
+    this.failureTimer = setTimeout(() => {
+      this.failureTimer = undefined
+      if (!this.online) this.syncFailed = true
+    }, 5000)
+  }
+
+  retrySync() {
+    if (!this.syncFailed) return
+    if (this.initFailed) return location.reload()
+    this.syncFailed = false
+    this.waitForRecovery()
+    api.reconnectEvents()
+  }
 
   filter = $state<Filter>({ kind: 'all' })
   search = $state('')
   selected = new SvelteSet<string>()
+  selecting = $derived(this.selected.size > 0)
+  swipeEnabled = $derived(display.swipe)
+  setDisplay(change: Partial<Display>) {
+    Object.assign(display,change)
+    try { api.saveDisplay(JSON.stringify(display)) }
+    catch { this.toast('error','Could not save display preferences.') }
+  }
+  editId = $state<string | null>(null)
+  editSaving = $state(false)
+  actionId = $state<string | null>(null)
+  bulkBusy = $state(false)
+
+  exitSelection() {
+    this.selected.clear()
+  }
+
+  toggleSelected(id: string) {
+    if (this.bulkBusy) return
+    if (this.selected.has(id)) this.selected.delete(id)
+    else this.selected.add(id)
+  }
+
+  async bulk(kind: 'pause' | 'resume' | 'remove', ids: string[], deleteFiles = false) {
+    if (this.bulkBusy || !ids.length) return
+    const allow = kind === 'resume' && ids.some(id => /^(http|ftp):/i.test(this.jobs[id]?.url ?? '') && !this.jobs[id]?.allowHttp)
+    if (allow && !window.confirm('Resume over unencrypted HTTP or FTP? Data may be read or modified in transit.')) return
+    this.bulkBusy = true
+    try {
+      try {
+        if (kind === 'remove') await api.remove(ids, deleteFiles)
+        else if (kind === 'pause') await api.pause(ids)
+        else await api.resume(ids, allow)
+      } catch {
+        // A response can be lost after some or all jobs have already changed.
+      }
+      const state = await api.getState()
+      const status = new Map(state.jobs.map(j => [j.id, j.status]))
+      // Use the existing event-stream recovery path if the command's update was missed.
+      if (ids.some(id => this.jobs[id]?.status !== status.get(id))) api.reconnectEvents()
+      const failed = ids.filter(id => {
+        const s = status.get(id)
+        if (kind === 'remove') return !!s
+        if (kind === 'pause') return s !== 'paused'
+        return !s || s === 'failed' || s === 'paused'
+      })
+      if (failed.length) {
+        this.toast('error', 'Could not ' + kind + ' ' + failed.length + ' of ' + ids.length + ' downloads')
+        if (this.selecting) {
+          this.selected.clear()
+          const visible = new Set(this.visibleIds)
+          for (const id of failed) if (status.has(id) && visible.has(id)) this.selected.add(id)
+        }
+      } else {
+        this.exitSelection()
+        if (kind === 'remove') this.toast('success', ids.length === 1 ? 'Download removed' : ids.length + ' downloads removed')
+        if (kind === 'resume' && this.filter.kind === 'status') this.filter = { kind: 'all' }
+      }
+      if (kind === 'remove') this.confirmRemove = null
+    } catch {
+      this.toast('error', 'Could not verify the download list. Check it before trying again.')
+    } finally {
+      this.bulkBusy = false
+    }
+  }
   collapsed = new SvelteSet<string>()
   detailsId = $state<string | null>(null)
   /** Sidebar drawer on narrow screens. */
@@ -151,37 +257,83 @@ class AppStore {
     return out
   })
 
-  rows = $derived.by((): Row[] => {
-    const q = this.search.trim().toLowerCase()
-    const f = this.filter
-    const match = (j: Job) =>
-      (!q || j.filename.toLowerCase().includes(q) || j.url.toLowerCase().includes(q)) &&
-      (f.kind === 'all' ||
-        f.kind === 'batch' ||
-        (f.kind === 'status' && group(j.status) === f.status) ||
-        (f.kind === 'category' && j.category === f.category))
+  category = $state('All')
+  categorySheet = $state<{ jobId?: string } | null>(null)
+  preferences = $state.raw<Preferences>(loadCategories('{}'))
+  categoryIndex = $derived(categoryIndex(Object.values(this.jobs), this.preferences))
 
-    if (f.kind === 'batch') {
-      const b = this.batches[f.id]
-      if (!b) return []
-      return [{ type: 'batch', batch: b, jobs: this.ordered.filter((j) => j.batchId === f.id && match(j)) }]
+  saveCategories(change: Partial<Preferences>) {
+    const next = {...this.preferences,...change}
+    const {names,assigned,rules,folders} = next
+    if (names.length > Math.max(categoryLimit, this.preferences.names.length)) return false
+    try {
+      const value = JSON.stringify({...next, assigned:[...assigned], rules:[...rules], folders:[...folders]})
+      if (value.length > 512 * 1024) throw Error('Category preferences too large')
+      api.saveCategories(value)
+    } catch {
+      this.toast('error','Could not save categories.')
+      return false
     }
-    // Group batches in "All" (and while searching); otherwise show a flat list.
-    const grouped = f.kind === 'all'
-    const rows: Row[] = []
+    this.preferences = next
+    return true
+  }
+
+  pruneAssignments() {
+    const {names, assigned} = this.preferences
+    if (!assigned.size) return
+    const remaining = new Map([...assigned].filter(([id]) => Object.prototype.hasOwnProperty.call(this.jobs,id)))
+    if (remaining.size !== assigned.size) this.saveCategories({names,assigned:remaining})
+  }
+  order = $state<Order>(readOrder(''))
+  sorting = $state(false)
+  midnight = $state(new Date().setHours(0,0,0,0))
+
+  setOrder(order: Order) {
+    this.order = order
+    api.saveOrder([order.key, order.descending ? 'desc' : 'asc', order.grouped ? 'day' : 'flat'].join(':'))
+    this.sorting = false
+  }
+
+  clearFilters() {
+    this.search = ''
+    this.category = 'All'
+    this.filter = { kind: 'all' }
+  }
+
+  candidates = $derived.by(() => {
+    const q = this.search.trim().toLowerCase()
+    return this.ordered.filter(j => (!q || j.filename.toLowerCase().includes(q)) &&
+      (this.category === 'All' || this.categoryIndex.byId.get(j.id) === this.category))
+  })
+
+  filterCounts = $derived.by(() => {
+    const c: StatusCounts = { all: this.candidates.length, active: 0, queued: 0, paused: 0, completed: 0, failed: 0 }
+    for (const j of this.candidates) c[group(j.status)]++
+    return c
+  })
+
+  matches = $derived.by(() => {
+    const f = this.filter
+    return this.candidates.filter(j => f.kind === 'all' ||
+      (f.kind === 'batch' ? j.batchId === f.id : f.kind === 'category' ? j.category === f.category : group(j.status) === f.status))
+  })
+
+  rows = $derived.by((): (Row & {heading?:string})[] => {
+    const batchView = this.order.key === 'queue' && !this.order.grouped &&
+      this.filter.kind !== 'status' && !this.search.trim() && this.category === 'All'
+    const rows: (Row & {heading?:string})[] = []
     const seen = new Map<string, Job[]>()
-    for (const j of this.ordered) {
-      if (!match(j)) continue
-      if (grouped && j.batchId && this.batches[j.batchId]) {
-        let list = seen.get(j.batchId)
-        if (!list) {
-          list = []
-          seen.set(j.batchId, list)
-          rows.push({ type: 'batch', batch: this.batches[j.batchId], jobs: list })
-        }
-        list.push(j)
-      } else {
-        rows.push({ type: 'job', job: j })
+    for (const section of arrange([...this.matches], this.order, this.midnight)) {
+      for (const j of section.items) {
+        if (batchView && j.batchId && this.batches[j.batchId]) {
+          let list = seen.get(j.batchId)
+          if (!list) {
+            list = []
+            seen.set(j.batchId, list)
+            rows.push({ type: 'batch', batch: this.batches[j.batchId], jobs: list })
+          }
+          list.push(j)
+        } else rows.push({ type:'job', job:j, heading: section.items[0] === j ? section.title : '' })
       }
     }
     return rows
@@ -197,13 +349,29 @@ class AppStore {
   async resync(signal: AbortSignal) {
     const st = await api.getState(signal)
     signal.throwIfAborted()
+    if (!Array.isArray(st?.jobs) || !Array.isArray(st.batches) || !st.settings) {
+      throw new SyntaxError('Incomplete snapshot')
+    }
     const jobs: Record<string, Job> = {}
-    for (const j of st.jobs) jobs[j.id] = j
-    this.jobs = jobs
+    for (const j of st.jobs) {
+      if (!j?.id) throw new SyntaxError('Invalid download')
+      jobs[j.id] = j
+    }
     const batches: Record<string, Batch> = {}
-    for (const b of st.batches) batches[b.id] = b
+    for (const b of st.batches) {
+      if (!b?.id) throw new SyntaxError('Invalid batch')
+      batches[b.id] = b
+    }
+    this.jobs = jobs
+    if (this.detailsId && !jobs[this.detailsId]) this.detailsId = null
+    if (this.actionId && !jobs[this.actionId]) this.actionId = null
+    if (this.editId && !jobs[this.editId]) this.editId = null
+    if (this.categorySheet?.jobId && !jobs[this.categorySheet.jobId]) this.categorySheet = null
+    this.pruneAssignments()
+    for (const id of this.selected) if (!jobs[id]) this.selected.delete(id)
     this.batches = batches
     this.settings = st.settings
+    if (!display.theme) this.setDisplay({ theme: st.settings.theme ?? 'system' })
     this.speed = {}
     this.conns = {}
     this.paths = {}
@@ -211,10 +379,39 @@ class AppStore {
   }
 
   async init() {
-    api.on('connection:lost', () => (this.online = false))
+    window.addEventListener('displaySaveFailed', () => this.toast('error','Could not save display preferences.'))
+    this.order = readOrder(api.libraryOrder)
+    window.addEventListener('categoriesSaved', event => {
+      if (!(event as CustomEvent<boolean>).detail) {
+        this.toast('error','Android could not save category changes.')
+        return
+      }
+      try { localStorage.removeItem(preferenceKey) } catch { /* Legacy storage unavailable. */ }
+    })
+    // Never resurrect deleted categories from stale origin-specific storage.
+    if (api.categories !== undefined) this.preferences = loadCategories(api.categories)
+    else {
+      let legacy: string | null = null
+      try { legacy = localStorage.getItem(preferenceKey) } catch { /* No accessible legacy data. */ }
+      if (legacy) {
+        this.preferences = loadCategories(legacy)
+        this.saveCategories(this.preferences)
+      }
+    }
+    api.on('connection:lost', (reason:string) => {
+      this.online = false
+      this.history = []
+      this.lastIssue = reason
+      this.waitForRecovery()
+    })
     api.on('connection:restored', () => {
+      clearTimeout(this.failureTimer)
+      this.failureTimer = undefined
+      this.syncFailed = false
+      this.lastSync = Date.now()
       this.online = true
       this.refreshLinks()
+      if (!this.app) api.appInfo().then(info=>this.app=info).catch(()=>this.lastIssue='Version lookup failed')
     })
 
     api.on('job', (j: Job) => {
@@ -223,19 +420,17 @@ class AppStore {
         delete this.speed[j.id]
         delete this.conns[j.id]
         delete this.paths[j.id]
-        if (Object.keys(this.speed).length === 0 && this.history.at(-1)) {
-          this.history = [...this.history.slice(1 - HISTORY), 0]
-        }
+        if (!Object.keys(this.speed).length) this.sample()
       }
     })
     api.on('progress', (list: Progress[]) => {
       const live = new Set<string>()
       for (const p of list) {
-        live.add(p.id)
         const j = this.jobs[p.id]
         if (!j) throw new Error('Download missing from snapshot') // Reconnect and fetch the complete job.
         j.elapsedSeconds = p.elapsedSeconds
         if (p.status !== 'downloading') continue
+        live.add(p.id)
         j.status = p.status
         j.downloaded = p.downloaded
         if (p.size > 0) j.size = p.size
@@ -248,8 +443,9 @@ class AppStore {
       for (const k of Object.keys(this.speed)) if (!live.has(k)) delete this.speed[k]
       for (const k of Object.keys(this.paths)) if (!live.has(k)) delete this.paths[k]
       for (const k of Object.keys(this.conns)) if (!live.has(k)) delete this.conns[k]
-      this.history = [...this.history.slice(1 - HISTORY), this.totalSpeed]
+      this.sample()
     })
+    api.on('removal:failed', (count: number) => this.toast('error', 'Could not delete ' + count + ' local file(s) after removing downloads.'))
     api.on('jobs:removed', (ids: string[]) => {
       for (const i of ids) {
         delete this.jobs[i]
@@ -257,8 +453,13 @@ class AppStore {
         delete this.paths[i]
         delete this.conns[i]
         this.selected.delete(i)
+        if (this.categorySheet?.jobId === i) this.categorySheet = null
+        if (this.editId === i) this.editId = null
+        if (this.actionId === i) this.actionId = null
         if (this.detailsId === i) this.detailsId = null
       }
+      this.sample()
+      this.pruneAssignments()
     })
     api.on('batch', (b: Batch) => (this.batches[b.id] = b))
     api.on('batch:removed', (bid: string) => {
@@ -270,14 +471,13 @@ class AppStore {
       this.refreshLinks()
     })
     api.on('links', () => this.refreshLinks())
-    this.refreshLinks()
     api.on('job:done', (j: Job) => {
       const b = j.batchId ? this.batchStats[j.batchId] : null
       if (b && b.completed + b.failed === b.total) {
         const bn = this.batches[j.batchId!]?.name ?? 'Batch'
         this.toast(b.failed ? 'info' : 'success', `${bn} finished`, `${b.completed} of ${b.total} files${b.failed ? ` · ${b.failed} failed` : ''}`)
       } else if (!j.batchId) {
-        this.toast('success', 'Download complete', j.filename, { label: 'Open', run: () => api.openFile(j.id) })
+        this.toast('success', 'Download complete', j.filename, { label: 'Open', key:j.id, run: () => api.openFile(j.id) })
       }
     })
     const openUrls = (urls: string[]) => {
@@ -290,20 +490,19 @@ class AppStore {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') api.reconnectEvents()
     })
-    this.run(api.pendingURLs().then(openUrls), 'Could not receive shared links')
-
-    // Local app version and source attribution.
-    this.run(
-      api.appInfo().then((info) => {
-        this.app = info
-      }),
-      'Could not load application information',
-    )
+    api.pendingURLs().then(openUrls).catch(() => {
+      this.lastIssue = 'Shared link lookup failed'
+      this.toast('error', 'Could not receive shared links')
+    })
   }
 
   async refreshLinks() {
     const request = ++this.linkRequest
-    const status = await this.run(api.networkStatus(), 'Could not refresh network connections')
+    const status = await api.networkStatus().catch(() => {
+      if (request !== this.linkRequest) return
+      this.lastIssue = 'Network status lookup failed'
+      if (this.online) this.toast('error', 'Could not refresh network connections')
+    })
     if (status && request === this.linkRequest) {
       this.links = status.links
       this.cellular = status.cellular
@@ -312,9 +511,17 @@ class AppStore {
 
   // ---------- actions ----------
   toast(kind: Toast['kind'], title: string, body?: string, action?: Toast['action']) {
+    if (this.toasts.some(t => t.kind === kind && t.title === title && t.body === body &&
+      t.action?.key === action?.key && t.action?.label === action?.label)) return
     const t: Toast = { id: ++this.toastSeq, kind, title, body, action }
-    this.toasts = [...this.toasts.slice(-3), t]
-    setTimeout(() => this.dismiss(t.id), action ? 7000 : 4500)
+    // Keep the visible notice stable. Prioritise errors over queued confirmations.
+    const [current, ...waiting] = this.toasts
+    if (!current) this.toasts = [t]
+    else {
+      if (kind === 'error') waiting.splice(waiting.filter(w => w.kind === 'error').length, 0, t)
+      else waiting.push(t)
+      this.toasts = [current, ...waiting.slice(0, 3)]
+    }
   }
   dismiss(id: number) {
     this.toasts = this.toasts.filter((t) => t.id !== id)
@@ -337,8 +544,8 @@ class AppStore {
     return this.run(api.pause(ids))
   }
   resume(ids: string[]) {
-    const allowHttp = ids.some(id => /^http:\/\//i.test(this.jobs[id]?.url ?? '') && !this.jobs[id]?.allowHttp)
-    if (allowHttp && !window.confirm('Resume over unencrypted HTTP? The link and download may be read or modified in transit.')) return
+    const allowHttp = ids.some(id => /^(?:http|ftp):\/\//i.test(this.jobs[id]?.url ?? '') && !this.jobs[id]?.allowHttp)
+    if (allowHttp && !window.confirm('Resume over unencrypted HTTP or FTP? The link and download may be read or modified in transit.')) return
     return this.run(api.resume(ids, allowHttp).then(() => {
       if (this.filter.kind === 'status' && ['paused', 'failed', 'queued'].includes(this.filter.status)) {
         this.filter = { kind: 'all' }
@@ -360,8 +567,7 @@ class AppStore {
     this.confirmRemove = { ids, label }
   }
   async remove(ids: string[], deleteFiles: boolean) {
-    await this.run(api.remove(ids, deleteFiles))
-    this.confirmRemove = null
+    await this.bulk('remove', ids, deleteFiles)
   }
   batchJobIds(bid: string) {
     return this.ordered.filter((j) => j.batchId === bid).map((j) => j.id)

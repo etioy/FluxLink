@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/StrStark/advance-download-manager/internal/fileproto"
 )
 
 var ErrHTTPSDowngrade = errors.New("refusing HTTPS downgrade")
@@ -46,9 +48,15 @@ func SafeRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func validateDownloadURL(raw string, headers map[string]string, allowHTTP bool) error {
-	u, err := url.ParseRequestURI(raw)
+	if strings.ContainsAny(raw, " \t\r\n\\") {
+		return errors.New("invalid URL; encode spaces and special characters")
+	}
+	u, err := url.Parse(raw)
+	if err == nil && fileproto.Supported(u.Scheme) {
+		return fileproto.Validate(u, headers, allowHTTP)
+	}
 	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
-		return errors.New("enter an HTTP or HTTPS URL without embedded credentials")
+		return errors.New("use HTTP, HTTPS, FTP, FTPS or SFTP without embedded credentials")
 	}
 	if u.Scheme == "http" {
 		if !allowHTTP {

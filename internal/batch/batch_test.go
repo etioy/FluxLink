@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+func TestProtocolLinksPreserveQueries(t *testing.T) {
+	links := []string{"ftp://example.org/a%20b", "ftps://example.org/c", "sftp://example.org/d", "https://example.org/file?sig=%2B&range=[1-4]&token=x!"}
+	if got := ExtractURLs(strings.Join(links, "\n")); !reflect.DeepEqual(got, links) {
+		t.Fatal(got)
+	}
+}
+
 func TestExpandPattern(t *testing.T) {
 	cases := []struct {
 		in   string

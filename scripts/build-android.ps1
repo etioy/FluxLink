@@ -19,11 +19,11 @@ function Invoke-Checked {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = Join-Path $env:LOCALAPPDATA 'FluxLinkBuild'
 $toolsRoot = Join-Path $buildRoot 'tools'
-$env:GOROOT = Join-Path $toolsRoot 'go'
+$env:GOROOT = Join-Path $toolsRoot 'go1.27.5\go'
 $env:GOPATH = Join-Path $buildRoot 'gopath'
 $env:GOMODCACHE = Join-Path $env:GOPATH 'pkg\mod'
 $env:GOCACHE = Join-Path $buildRoot 'cache\go-build'
-$env:GOBIN = Join-Path $buildRoot 'bin'
+$env:GOBIN = Join-Path $toolsRoot 'go1.27.5\mobile-bin'
 $env:GOTOOLCHAIN = 'local'
 $env:GOFLAGS = '-mod=readonly'
 $env:GOSUMDB = 'sum.golang.org'
@@ -135,8 +135,8 @@ foreach ($path in $requiredFiles) {
 
 $go = Join-Path $env:GOROOT 'bin\go.exe'
 $goVersion = & $go version
-if ($LASTEXITCODE -ne 0 -or $goVersion -notlike 'go version go1.27.4 *') {
-    throw "Expected Go 1.27.4; found $goVersion"
+if ($LASTEXITCODE -ne 0 -or $goVersion -notlike 'go version go1.27.5 *') {
+    throw "Expected Go 1.27.5; found $goVersion"
 }
 $nodeVersion = & (Join-Path $env:NODE_HOME 'node.exe') --version
 if ($LASTEXITCODE -ne 0 -or $nodeVersion -ne 'v24.14.0') {
@@ -150,6 +150,9 @@ if ($ndkProperties -notmatch 'Pkg\.Revision\s*=\s*27\.2\.12479018') {
 foreach ($tool in @('gomobile.exe', 'gobind.exe')) {
     $toolPath = Join-Path $env:GOBIN $tool
     $metadata = & $go version -m $toolPath
+    if ($metadata[0] -notmatch ': go1\.27\.5$') {
+        throw "$tool must be built with Go 1.27.5."
+    }
     if ($LASTEXITCODE -ne 0 -or ($metadata -join "`n") -notmatch 'golang\.org/x/mobile\s+v0\.0\.0-20260908204917-8b95e45f8d3e\s+h1:zYnHsDmxfxKH/x9DjYNAdoIdMsP8enB1Ncb10b3pdHk=') {
         throw "$tool does not match the pinned x/mobile module and checksum."
     }

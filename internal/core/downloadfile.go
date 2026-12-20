@@ -53,7 +53,11 @@ func partialName(j *Job) (string, error) {
 	if j.Filename == "" || !filepath.IsLocal(j.Filename) || filepath.Base(j.Filename) != j.Filename {
 		return "", errors.New("invalid download filename")
 	}
-	return j.Filename + ".part", nil
+	base := j.partBase()
+	if !filepath.IsLocal(base) || filepath.Base(base) != base || base == "." {
+		return "", errors.New("invalid partial filename")
+	}
+	return base + ".part", nil
 }
 
 func linkCompleted(root *os.Root, from, to string) error {

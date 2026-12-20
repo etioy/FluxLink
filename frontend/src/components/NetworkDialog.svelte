@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  let { active }: { active:boolean } = $props()
   import Icon from './Icon.svelte'
   import Toggle from './Toggle.svelte'
   import { store } from '../lib/store.svelte'
@@ -25,10 +25,7 @@
   let saving = $state(false)
   let applied = $state(false)
   const dirty = $derived(draftMode !== null || draftConsent !== null)
-  let cellularConsent = $state(untrack(() => store.settings.cellularConsent))
-  $effect(() => {
-    if (draftConsent === null) cellularConsent = store.settings.cellularConsent
-  })
+  const cellularConsent = $derived(draftConsent ?? store.settings.cellularConsent)
   const mode = $derived(draftMode ?? savedMode())
   const transferredFor = (id: string) => Object.values(store.paths).flat().filter((p) => p.id === id).reduce((n, p) => n + (p.bytes ?? 0), 0)
   const friendlyLabel = (kind: string) => ({ wifi: 'Wi-Fi', cellular: 'Mobile data', ethernet: 'Ethernet', vpn: 'VPN', usb: 'USB' } as Record<string, string>)[kind] ?? 'Network'
@@ -55,6 +52,7 @@
 
 </script>
 
+{#if active}
 <div class="screen-stack">
   <section class="clay-panel panel-inset" aria-label="Network mode">
     <h2>Network mode</h2>
@@ -64,7 +62,7 @@
       {/each}
     </div>
     <p class="screen-note">{{ auto: 'Downloads use the current default network.', wifi: 'Downloads use Wi-Fi only.', cellular: 'Downloads use mobile data only.', dual: 'Downloads can use Wi-Fi and mobile data together.' }[mode]}</p>
-    <Toggle checked={cellularConsent} disabled={saving} onchange={(checked) => (draftConsent = cellularConsent = checked)}
+    <Toggle checked={cellularConsent} disabled={saving} onchange={(checked) => (draftConsent = checked)}
       label="Allow mobile data" hint="Use your carrier plan when the selected mode permits it." />
     {#if mode === 'cellular' && !cellularConsent}
       <p class="screen-note text-warn">Mobile-only downloads wait for your consent.</p>
@@ -85,7 +83,6 @@
 
   <section class="screen-stack" aria-label="Device networks">
     <h2>Device networks</h2>
-    {#if !store.online}<p role="status" class="screen-note">Connection to the engine is unavailable.</p>{/if}
     {#each store.links as link (link.id)}
       {@const rate = store.linkSpeed[link.id] ?? 0}
       {@const conns = store.linkConnections[link.id] ?? 0}
@@ -103,6 +100,7 @@
   </section>
 
 </div>
+{/if}
 
 {#snippet device(kind: string, label: string, status: string, badge: string, rate: number, conns: number, transferred: number)}
   <article class="clay-panel network-entry" data-band={kind}>

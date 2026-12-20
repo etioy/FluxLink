@@ -28,9 +28,9 @@ type Item struct {
 	Dir      string `json:"dir,omitempty"`
 }
 
-var urlRe = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
+var urlRe = regexp.MustCompile(`(?i)(?:https?|s?ftp|ftps)://[^\s<>"'` + "`" + `]+`)
 
-// ExtractURLs finds every http(s) URL in free text, trims trailing
+// ExtractURLs finds supported URLs in free text, trims trailing
 // punctuation, and removes duplicates while keeping order. Lines that contain
 // a range pattern like [1-10] are expanded.
 func ExtractURLs(text string) []string {
@@ -43,14 +43,23 @@ func ExtractURLs(text string) []string {
 		}
 	}
 	for _, m := range urlRe.FindAllString(text, -1) {
-		m = strings.TrimRight(m, ".,;:!?)}'\"")
+		if !strings.Contains(m, "?") {
+			m = strings.TrimRight(m, ".,;:!?)}'\"")
+		}
 		// Keep "]" only when it closes a bracket inside the URL (patterns, IPv6).
-		for strings.HasSuffix(m, "]") && strings.Count(m, "]") > strings.Count(m, "[") {
+		for !strings.Contains(m, "?") && strings.HasSuffix(m, "]") && strings.Count(m, "]") > strings.Count(m, "[") {
 			m = strings.TrimRight(m[:len(m)-1], ".,;:!?)}'\"")
 		}
-		if HasPattern(m) {
-			if exp, err := ExpandPattern(m); err == nil {
+		path, suffix, query := strings.Cut(m, "?")
+		if !strings.HasPrefix(strings.ToLower(m), "http") && !strings.Contains(strings.SplitN(m, "://", 2)[1], "/") {
+			continue
+		}
+		if HasPattern(path) {
+			if exp, err := ExpandPattern(path); err == nil {
 				for _, e := range exp {
+					if query {
+						e += "?" + suffix
+					}
 					add(e)
 				}
 				continue
@@ -193,15 +202,12 @@ func parseCSV(s string) ([]Item, error) {
 		return nil, err
 	}
 	var items []Item
-	for i, row := range rows {
+	for _, row := range rows {
 		if len(row) == 0 {
 			continue
 		}
 		u := strings.TrimSpace(row[0])
-		if i == 0 && !strings.HasPrefix(u, "http") {
-			continue // header
-		}
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		if urlRe.FindString(u) != u || u == "" {
 			continue
 		}
 		it := Item{URL: u}

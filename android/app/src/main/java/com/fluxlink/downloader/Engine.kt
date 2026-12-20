@@ -44,6 +44,7 @@ object Engine : Listener {
         NetworkMonitor.start(app)
         check(NetworkMonitor.awaitReady()) { "Android network snapshot could not be initialized" }
         val u = Admmobile.start(dataDir.absolutePath, downloadDir().absolutePath, stateKey())
+        TransferStats.start(app)
         Admmobile.setListener(this)
         url = u
         retryExports()
@@ -135,13 +136,18 @@ object Engine : Listener {
     override fun onActiveChanged(active: Long) {
         main.post {
             val running = Admmobile.activeCount() > 0
+            TransferStats.flush()
             NetworkMonitor.setTransferActive(running)
             if (running) DownloadService.ensureRunning(app) else DownloadService.instance?.stopWhenIdle()
         }
     }
 
     override fun onProgress(active: Long, bytesPerSec: Long, downloaded: Long, total: Long, elapsedSeconds: Long) {
-        main.post { DownloadService.instance?.showProgress(active, bytesPerSec, downloaded, total, elapsedSeconds) }
+        val tick = android.os.SystemClock.elapsedRealtime()
+        main.post {
+            DownloadService.instance?.showProgress(active, bytesPerSec, downloaded, total, elapsedSeconds)
+            TransferStats.progress(bytesPerSec, tick)
+        }
     }
 
     override fun onMultiLinkChanged(enabled: Boolean) = Unit
@@ -151,6 +157,7 @@ object Engine : Listener {
     }
 
     override fun onDownloadComplete(id: String, filename: String, path: String, inBatch: Boolean, elapsedSeconds: Long) {
+        main.post { TransferStats.flush() }
         val file = File(path)
         FileExport.enqueue(app, id, file) { published ->
             if (!inBatch) Notifications.showComplete(app, filename, file, id, published, elapsedSeconds)

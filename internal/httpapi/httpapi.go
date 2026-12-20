@@ -72,6 +72,8 @@ func Handler(cfg Config, svc *service.Service, hub *Hub, assets fs.FS) http.Hand
 
 func withAuth(cfg Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Snapshots and event payloads can contain signed URLs and private headers.
+		w.Header().Set("Cache-Control", "no-store")
 		if cfg.Token == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -150,6 +152,18 @@ func dispatch(cfg Config, s *service.Service, method string, a []json.RawMessage
 			return nil, err
 		}
 		return s.DiskFree(d)
+	case "EditPaused":
+		req, err := arg[core.EditRequest](a, 0)
+		if err != nil {
+			return nil, err
+		}
+		return s.EditPaused(req)
+	case "ResolveTargets":
+		items, err := arg[[]core.AddRequest](a, 0)
+		if err != nil {
+			return nil, err
+		}
+		return core.ResolveTargets(items), nil
 	case "AddDownload":
 		req, err := arg[core.AddRequest](a, 0)
 		if err != nil {
@@ -262,7 +276,6 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()

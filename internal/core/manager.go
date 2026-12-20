@@ -43,13 +43,14 @@ type State struct {
 
 // AddRequest describes a single new download.
 type AddRequest struct {
-	URL         string            `json:"url"`
-	Filename    string            `json:"filename"`
-	Dir         string            `json:"dir"`
-	Connections int               `json:"connections"`
-	Headers     map[string]string `json:"headers"`
-	Paused      bool              `json:"paused"`
-	AllowHTTP   bool              `json:"allowHttp"`
+	URL              string            `json:"url"`
+	Filename         string            `json:"filename"`
+	Dir              string            `json:"dir"`
+	Connections      int               `json:"connections"`
+	Headers          map[string]string `json:"headers"`
+	Paused           bool              `json:"paused"`
+	AllowHTTP        bool              `json:"allowHttp"`
+	DestinationProof string            `json:"destinationProof,omitempty"`
 	// Hints from a previous probe so the list looks right immediately.
 	Size int64 `json:"size"`
 }
@@ -92,6 +93,8 @@ func (s *speedState) update(t time.Time, transferred int64, active bool) float64
 
 // Manager owns all jobs and schedules runners.
 type Manager struct {
+	transfers transferCounters
+
 	mu       sync.Mutex
 	jobs     map[string]*Job
 	order    []string
@@ -557,7 +560,7 @@ func (m *Manager) AddBatch(req BatchRequest) (Batch, error) {
 }
 
 func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
-	u := strings.TrimSpace(req.URL)
+	u := directLink(strings.TrimSpace(req.URL))
 	if err := validateDownloadURL(u, req.Headers, req.AllowHTTP || m.privateRoot == ""); err != nil {
 		return nil, err
 	}
@@ -579,23 +582,32 @@ func (m *Manager) newJobLocked(req AddRequest, batchID string) (*Job, error) {
 		size = -1
 	}
 	j := &Job{
-		ID:          newID(),
-		BatchID:     batchID,
-		URL:         u,
-		Filename:    name,
-		Dir:         expandHome(dir),
-		Category:    CategoryFor(name),
-		Size:        size,
-		Status:      StatusQueued,
-		Connections: conns,
-		Headers:     req.Headers,
-		AllowHTTP:   req.AllowHTTP,
-		Position:    m.nextPositionLocked(),
-		CreatedAt:   now(),
+		ID:               newID(),
+		BatchID:          batchID,
+		URL:              u,
+		Filename:         name,
+		Dir:              expandHome(dir),
+		Category:         CategoryFor(name),
+		Size:             size,
+		Status:           StatusQueued,
+		Connections:      conns,
+		Headers:          req.Headers,
+		AllowHTTP:        req.AllowHTTP,
+		DestinationProof: req.DestinationProof,
+		Position:         m.nextPositionLocked(),
+		CreatedAt:        now(),
 	}
 	if name == "" {
 		j.Filename = FilenameFromURLString(u)
 		j.Category = CategoryFor(j.Filename)
+	}
+	// Serialize the final check with insertion, including simultaneous RPCs.
+	if req.DestinationProof != "" {
+		for _, existing := range m.jobs {
+			if existing.Status != StatusCompleted && strings.EqualFold(existing.Filename, j.Filename) {
+				return nil, errors.New("another download already uses this name; choose a new filename")
+			}
+		}
 	}
 	if m.settings.CategorizeByType && req.Dir == "" && batchID == "" && j.Category != "other" {
 		j.Dir = filepath.Join(j.Dir, strings.ToUpper(j.Category[:1])+j.Category[1:])
@@ -662,7 +674,7 @@ func (m *Manager) ResumeConfirmed(ids []string, allowHTTP bool) {
 		if !ok || (j.Status != StatusPaused && j.Status != StatusFailed) {
 			continue
 		}
-		if allowHTTP && strings.HasPrefix(j.URL, "http://") && validateDownloadURL(j.URL, j.Headers, true) == nil {
+		if allowHTTP && (strings.HasPrefix(strings.ToLower(j.URL), "http://") || strings.HasPrefix(strings.ToLower(j.URL), "ftp://")) && validateDownloadURL(j.URL, j.Headers, true) == nil {
 			j.AllowHTTP = true
 		}
 		// A runner that is still winding down will see Queued and leave it.
@@ -726,6 +738,12 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 	// DNS operation. Cleanup is serialized after every runner has stopped, so
 	// a cancellation can never race a worker's final write.
 	cleanup := func() {
+		failed := 0
+		defer func() {
+			if failed > 0 {
+				m.emit.Emit("removal:failed", failed)
+			}
+		}()
 		for _, r := range stop {
 			<-r.done
 		}
@@ -737,17 +755,23 @@ func (m *Manager) Remove(ids []string, deleteFiles bool) {
 			}
 			partial, err := partialName(&file.job)
 			if err != nil {
+				failed++
 				continue
 			}
 			root, err := m.openJobRoot(&file.job, false)
 			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					failed++
+				}
 				continue
 			}
 			name := file.job.Filename
 			if file.partial {
 				name = partial
 			}
-			_ = root.Remove(name)
+			if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failed++
+			}
 			_ = root.Close()
 		}
 	}
@@ -979,7 +1003,7 @@ func (m *Manager) finishRunner(r *runner, err error) {
 		j.Status = StatusQueued
 	case err != nil:
 		j.Status = StatusFailed
-		j.Error = err.Error()
+		j.Error = TransferError(err)
 		j.Retries++
 	default:
 		if ferr := m.finalizeLocked(j, r.stagedInfo); ferr != nil {
@@ -987,6 +1011,7 @@ func (m *Manager) finishRunner(r *runner, err error) {
 			j.Error = ferr.Error()
 		} else {
 			j.Status = StatusCompleted
+			m.transfers.completed.Add(1)
 			j.CompletedAt = now()
 			j.ExportPending = true
 			j.Downloaded = max(j.Downloaded, j.Size)

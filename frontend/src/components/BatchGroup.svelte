@@ -16,7 +16,7 @@
 
 <section class="clay-panel download-card" aria-label={`Batch ${batch.name}`}>
   <div class="file-top">
-    <button class="file-heading" aria-expanded={open} onclick={() => {
+    <button class="file-heading" disabled={store.selecting} aria-expanded={open} onclick={() => {
       if (open) store.collapsed.add(batch.id)
       else store.collapsed.delete(batch.id)
     }}>
@@ -26,6 +26,7 @@
         <span class="file-status">{stats?.completed ?? 0}/{stats?.total ?? 0} completed{stats?.failed ? ` · ${stats.failed} failed` : ''}</span>
       </span>
     </button>
+    {#if !store.selecting}
     {#if stats?.failed}
       <button class="icon-btn" aria-label="Retry failed files" onclick={() => store.run(api.retryFailed(batch.id))}><Icon name="retry" size={18} /></button>
     {/if}
@@ -35,6 +36,7 @@
       <button class="icon-btn" aria-label="Resume batch" onclick={() => store.resume(ids)}><Icon name="play" size={18} /></button>
     {/if}
     <button class="icon-btn" aria-label="Delete batch" onclick={() => store.askRemove(ids)}><Icon name="trash" size={18} /></button>
+    {/if}
   </div>
   {#if stats}
     <div class="file-progress">

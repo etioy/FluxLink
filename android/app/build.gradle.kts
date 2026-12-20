@@ -6,14 +6,26 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Release signing is read from android/keystore.properties (not committed):
-//   storeFile=/path/to/adm.jks
-//   storePassword=…
-//   keyAlias=adm
-//   keyPassword=…
+// Local releases use an external keystore and process-only credentials.
+// The isolated CI signing job supplies its own keystore.properties.
 val keystoreProps = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    val external = System.getenv("FLUXLINK_RELEASE_STORE")
+    if (external != null) {
+        val key = file(external).canonicalFile
+        require(key.isFile && !key.toPath().startsWith(rootDir.parentFile.canonicalFile.toPath())) {
+            "A production keystore outside the repository is required."
+        }
+        val password = requireNotNull(System.getenv("FLUXLINK_RELEASE_PASSWORD")) {
+            "Missing release signing credential."
+        }
+        setProperty("storeFile", key.path)
+        setProperty("keyAlias", System.getenv("FLUXLINK_RELEASE_ALIAS") ?: "fluxlink")
+        setProperty("storePassword", password)
+        setProperty("keyPassword", System.getenv("FLUXLINK_RELEASE_KEY_PASSWORD") ?: password)
+    } else {
+        val f = rootProject.file("keystore.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -25,7 +37,7 @@ android {
         minSdk = 26
         targetSdk = 35
         // Release builds pass these from the git tag (see scripts/build-android.sh).
-        versionCode = (project.findProperty("fluxlinkVersionCode") as String?)?.toInt() ?: 13
+        versionCode = (project.findProperty("fluxlinkVersionCode") as String?)?.toInt() ?: 10001
         versionName = (project.findProperty("fluxlinkVersionName") as String?) ?: "1.0.0"
     }
 
@@ -42,6 +54,8 @@ android {
 
     buildTypes {
         release {
+            isDebuggable = false
+            isJniDebuggable = false
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
@@ -73,8 +87,7 @@ androidComponents {
 }
 
 tasks.configureEach {
-    if (name.contains("Release", ignoreCase = true) &&
-        (name.startsWith("assemble") || name.startsWith("bundle") || name.startsWith("package")) &&
+    if (name in setOf("assembleRelease", "bundleRelease", "packageRelease", "packageReleaseBundle", "signReleaseBundle") &&
         keystoreProps.isEmpty()
     ) {
         doFirst { throw GradleException("Release signing is not configured; refusing debug-signing fallback") }

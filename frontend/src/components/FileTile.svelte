@@ -16,7 +16,7 @@
 </script>
 
 <div
-  class="flex shrink-0 items-center justify-center rounded-[10px] {tones[category] ?? tones.other}"
+  class="file-tile flex shrink-0 items-center justify-center rounded-[10px] {tones[category] ?? tones.other}"
   style="width:{size}px;height:{size}px"
 >
   <Icon name={categoryIcon[category] ?? 'file'} size={Math.round(size * 0.47)} />

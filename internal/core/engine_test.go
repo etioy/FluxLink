@@ -180,6 +180,9 @@ func TestSegmentedDownload(t *testing.T) {
 		t.Fatalf("unexpected job: %+v", done)
 	}
 	checkFile(t, filepath.Join(dir, "big.bin"), data)
+	if got := m.TransferCounters(); got != [4]int64{int64(len(data)), 0, 0, 1} {
+		t.Fatalf("segmented payload or completion counted incorrectly: %v", got)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "big.bin.part")); !os.IsNotExist(err) {
 		t.Fatal(".part file left behind")
 	}

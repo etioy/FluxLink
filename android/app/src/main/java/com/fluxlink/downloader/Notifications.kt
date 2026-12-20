@@ -152,9 +152,9 @@ object Notifications {
         }
     }
 
-    fun safeOpenMime(file: File): String? {
+    fun safeOpenMime(file: File, displayName: String = file.name): String? {
         if (!file.isFile) return null
-        val extension = file.extension.lowercase(Locale.ROOT)
+        val extension = File(displayName).extension.lowercase(Locale.ROOT)
         if (extension in setOf("apk", "apks", "apkm", "xapk", "aab")) return null
         // Unknown types must not fall back to a wildcard chooser that offers installers.
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: return null
