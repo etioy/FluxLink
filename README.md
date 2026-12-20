@@ -13,13 +13,27 @@
 - **Organise files.** Search, sort, filter, set category folders and review filename conflicts before downloading.
 - **Personalise the interface.** Choose your startup screen, download card layout, accent colour and theme, including AMOLED Black.
 
-<p>
-  <img src="docs/screenshots/dashboard.png" width="31%" alt="FluxLink dashboard showing a segmented download in dark mode">
-  <img src="docs/screenshots/network.png" width="31%" alt="Both network mode with Wi-Fi and mobile data enabled">
-  <img src="docs/screenshots/settings.png" width="31%" alt="Settings and Exit App in light mode">
+## Screenshots
+
+*These previews use sample data. Select any screenshot to open it at full size.*
+
+<p align="center">
+  <a href="docs/screenshots/dashboard.png"><img src="docs/screenshots/dashboard.png" width="31%" alt="Dashboard with Wi-Fi and mobile speeds"></a>
+  <a href="docs/screenshots/downloads.png"><img src="docs/screenshots/downloads.png" width="31%" alt="Downloads list with an active transfer"></a>
+  <a href="docs/screenshots/network.png"><img src="docs/screenshots/network.png" width="31%" alt="Network selection and connection status"></a>
 </p>
 
-*Interface previews use sample data. Actual speeds depend on your device, networks and the file server.*
+<p align="center">
+  <a href="docs/screenshots/add.png"><img src="docs/screenshots/add.png" width="31%" alt="Add a download from a URL"></a>
+  <a href="docs/screenshots/details.png"><img src="docs/screenshots/details.png" width="31%" alt="Download details and network contributions"></a>
+  <a href="docs/screenshots/sort.png"><img src="docs/screenshots/sort.png" width="31%" alt="Sort and group downloads"></a>
+</p>
+
+<p align="center">
+  <a href="docs/screenshots/batch.png"><img src="docs/screenshots/batch.png" width="31%" alt="Batch downloads and TXT import"></a>
+  <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="31%" alt="Settings and Exit App"></a>
+  <a href="docs/screenshots/appearance.png"><img src="docs/screenshots/appearance.png" width="31%" alt="AMOLED Black and accent colours"></a>
+</p>
 
 ## Installation
 
