@@ -24,15 +24,15 @@
 </p>
 
 <p align="center">
-  <a href="docs/screenshots/add.png"><img src="docs/screenshots/add.png" width="31%" alt="Add a download from a URL"></a>
-  <a href="docs/screenshots/details.png"><img src="docs/screenshots/details.png" width="31%" alt="Download details and network contributions"></a>
-  <a href="docs/screenshots/sort.png"><img src="docs/screenshots/sort.png" width="31%" alt="Sort and group downloads"></a>
+  <a href="docs/screenshots/add.png"><img src="docs/screenshots/add.png" width="31%" alt="Add downloads, paste links or import a batch"></a>
+  <a href="docs/screenshots/details.png"><img src="docs/screenshots/details.png" width="31%" alt="Active download details and network contributions"></a>
+  <a href="docs/screenshots/statistics.png"><img src="docs/screenshots/statistics.png" width="31%" alt="Cumulative download statistics"></a>
 </p>
 
 <p align="center">
-  <a href="docs/screenshots/batch.png"><img src="docs/screenshots/batch.png" width="31%" alt="Batch downloads and TXT import"></a>
-  <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="31%" alt="Settings and Exit App"></a>
-  <a href="docs/screenshots/appearance.png"><img src="docs/screenshots/appearance.png" width="31%" alt="AMOLED Black and accent colours"></a>
+  <a href="docs/screenshots/sort.png"><img src="docs/screenshots/sort.png" width="31%" alt="Downloads sorted by file size and grouped by date"></a>
+  <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="31%" alt="Settings sections"></a>
+  <a href="docs/screenshots/folders.png"><img src="docs/screenshots/folders.png" width="31%" alt="Storage and category folders"></a>
 </p>
 
 ## Installation
