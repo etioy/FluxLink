@@ -1,12 +1,31 @@
-# FluxLink
+<p align="center">
+  <img src="docs/branding/fluxlink.svg" width="104" height="104" alt="FluxLink app icon">
+</p>
 
-**Download files over Wi-Fi and mobile data at the same time.** FluxLink is an Android download manager developed by [@etioy](https://github.com/etioy). For files that support parallel transfers, FluxLink assigns different parts of the same file to the available networks. You can also use either connection on its own.
+<h1 align="center">FluxLink</h1>
 
-[Download the universal APK](https://github.com/etioy/FluxLink/releases/download/v1.0.0/FluxLink-1.0.0-universal.apk) · [Release notes](https://github.com/etioy/FluxLink/releases/tag/v1.0.0) · [MIT licence](LICENSE)
+<p align="center">
+  <strong>Two networks. One download.</strong><br>
+  An open-source Android download manager that can use Wi-Fi and mobile data together.
+</p>
 
-**Android 8.0+ (API 26) · Version 1.0.0 · Build 10001 · ARM64, ARMv7 and x86_64**
+<p align="center">
+  <a href="https://github.com/etioy/FluxLink/releases/tag/v1.0.0"><img src="docs/branding/release.svg" alt="Stable release v1.0.0"></a>
+  <a href="#installation"><img src="docs/branding/android.svg" alt="Android 8.0 and newer"></a>
+  <a href="LICENSE"><img src="docs/branding/licence.svg" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://github.com/etioy/FluxLink/releases/download/v1.0.0/FluxLink-1.0.0-universal.apk">Download APK</a></strong> &nbsp;·&nbsp;
+  <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#supported-links">Protocols</a> &nbsp;·&nbsp;
+  <a href="https://github.com/etioy/FluxLink/releases/tag/v1.0.0">Release notes</a>
+</p>
 
 ## Key features
+
+Developed by [@etioy](https://github.com/etioy), FluxLink splits supported files into parts and downloads them over both networks in parallel. You can also use either network on its own.
 
 - **Control network usage.** Choose a network mode, set connection limits and track how much each network contributes.
 - **Manage transfers.** Queue batches, pause and resume supported downloads, and continue in the background with a progress notification.
@@ -36,6 +55,8 @@
 </p>
 
 ## Installation
+
+**Android 8.0+ (API 26) · Version 1.0.0 · Build 10001 · ARM64, ARMv7 and x86_64**
 
 1. Download **FluxLink-1.0.0-universal.apk** from the [official release](https://github.com/etioy/FluxLink/releases/tag/v1.0.0). The same APK covers all supported architectures.
 2. Verify the APK against the [SHA-256 checksum](https://github.com/etioy/FluxLink/releases/download/v1.0.0/FluxLink-1.0.0-universal.apk.sha256). On Windows, run `Get-FileHash .\FluxLink-1.0.0-universal.apk -Algorithm SHA256`.
